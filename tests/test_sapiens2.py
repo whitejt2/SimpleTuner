@@ -12,6 +12,7 @@ from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_PRETRAIN_1B_REVISION,
     Sapiens2AssetSpec,
     Sapiens2AssetInventory,
+    Sapiens2PretrainTeacher,
     Sapiens2PreprocessSpec,
     Sapiens2TeacherManager,
 )
@@ -138,6 +139,13 @@ class Sapiens2TeacherManagerTests(unittest.TestCase):
         self.assertTrue(all(parameter.dtype == torch.bfloat16 for parameter in teacher.model.parameters()))
         self.assertTrue(all(not parameter.requires_grad for parameter in teacher.model.parameters()))
         self.assertEqual({"use_reentrant": False}, teacher.model.gradient_checkpointing_kwargs)
+
+    def test_quantized_teacher_does_not_enable_gradient_checkpointing(self):
+        model = FakeModel()
+        model.is_loaded_in_4bit = True
+        teacher = Sapiens2PretrainTeacher(model, Sapiens2AssetSpec(), Sapiens2PreprocessSpec())
+
+        self.assertIsNone(teacher.model.gradient_checkpointing_kwargs)
 
     def test_tensor_preprocessing_is_differentiable_and_matches_metadata(self):
         harness = LoaderHarness()

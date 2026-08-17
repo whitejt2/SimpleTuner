@@ -220,7 +220,7 @@ class Sapiens2PretrainTeacher:
         self.asset = asset
         self.preprocess_spec = preprocess_spec
         enable_checkpointing = getattr(self.model, "gradient_checkpointing_enable", None)
-        if callable(enable_checkpointing):
+        if callable(enable_checkpointing) and not getattr(self.model, "is_loaded_in_4bit", False):
             enable_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     @property

@@ -426,7 +426,7 @@ class Sapiens2DenseTeacher:
         self.preprocess_spec = preprocess_spec
         self.adapter = DENSE_TASK_ADAPTERS[DenseTask(asset.task)]
         enable_checkpointing = getattr(self.model, "gradient_checkpointing_enable", None)
-        if callable(enable_checkpointing):
+        if callable(enable_checkpointing) and not getattr(self.model, "is_loaded_in_4bit", False):
             enable_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     @property
