@@ -29,6 +29,8 @@ The auxiliary loss estimates predicted x0 from the current noisy latent and mode
 
 Before training begins, dense preflight enumerates the actual selected image samples and replays their persisted resize/crop geometry. Random crop positions are therefore identical to the image geometry used for VAE caching.
 
+Enabling dense anchoring automatically uses the versioned `.dense-anchor-v1.pt` VAE-cache namespace. Existing ordinary latent caches remain untouched, while aligned latents are generated once and reused by later dense-anchor runs.
+
 Source images are lazy-loaded one at a time. Only one Sapiens2 task model is resident while targets are built, and it is unloaded before the next task loads. Rank zero produces targets; distributed ranks synchronize and verify the same union manifest.
 
 Target tensors are content-addressed Safetensors with identity, dtype, shape, and checksum metadata. Writes and the readiness marker are atomic and mode `0600`. Cache keys include source content, dataset and transform fingerprints, task, exact repository revision, preprocessing contract, output size, and target parameters. Raw filepaths and backend names are represented only by hashes.

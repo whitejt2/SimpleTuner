@@ -6,4 +6,6 @@ Uma tarefa densa roda a cada oito passos concluídos do otimizador, em ordem fix
 
 Antes do treino, o preflight reproduz exatamente resize/crop, carrega uma imagem por vez, mantém apenas um teacher residente e grava Safetensors atômicos com checksum. Caminhos privados aparecem apenas como hashes. O padrão é `~/.cache/huggingface/hub` para modelos e `~/.cache/simpletuner/sapiens2_dense` para targets.
 
+Ao ativar dense anchoring, o namespace versionado de cache VAE `.dense-anchor-v1.pt` é usado automaticamente. Os latentes existentes permanecem intactos; os latentes alinhados são gerados uma vez e reutilizados.
+
 Em GPU de 16 GB use TAE e `keep_loaded=false`. Após interrupção, targets íntegros são reutilizados e só entradas ausentes ou corrompidas são refeitas. Consulte [o guia principal](SAPIENS2_ANCHORS.md) para assets, métricas e recuperação.

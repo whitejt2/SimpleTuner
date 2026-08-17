@@ -161,6 +161,15 @@ class VAECache(WebhookMixin):
         self.image_data_backend = image_data_backend
         self.cache_data_backend = cache_data_backend if cache_data_backend is not None else image_data_backend
         self.hash_filenames = hash_filenames
+        args = StateTracker.get_args()
+        dense_anchor_enabled = (
+            bool(args.get("sapiens2_dense_anchor_enabled", args.get("--sapiens2_dense_anchor_enabled", False)))
+            if isinstance(args, dict)
+            else bool(getattr(args, "sapiens2_dense_anchor_enabled", False))
+        )
+        self.vae_cache_filename_suffix = (
+            ".dense-anchor-v1" if dense_anchor_enabled and self.dataset_type_enum is DatasetType.IMAGE else ""
+        )
         self.vae = vae
         self.accelerator = accelerator
         self.cache_dir = cache_dir
@@ -690,7 +699,7 @@ class VAECache(WebhookMixin):
         base_filename = os.path.splitext(os.path.basename(filepath))[0]
         if self.hash_filenames:
             base_filename = str(sha256(str(base_filename).encode()).hexdigest())
-        base_filename = str(base_filename) + ".pt"
+        base_filename = str(base_filename) + self.vae_cache_filename_suffix + ".pt"
         subfolders = ""
         if self.instance_data_dir is not None:
             subfolders = os.path.dirname(filepath).replace(self.instance_data_dir, "")

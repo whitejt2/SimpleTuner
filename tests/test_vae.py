@@ -48,7 +48,31 @@ from simpletuner.helpers.training.state_tracker import StateTracker
 
 
 class TestVaeCache(unittest.TestCase):
-    def test_filename_mapping(self):
+    @patch("simpletuner.helpers.caching.vae.StateTracker.get_args")
+    def test_dense_anchor_mode_uses_versioned_vae_cache_filename(self, get_args):
+        get_args.return_value = SimpleNamespace(sapiens2_dense_anchor_enabled=True)
+        vae_cache = VAECache(
+            id="test-cache",
+            vae=None,
+            accelerator=None,
+            metadata_backend=None,
+            image_data_backend=None,
+            hash_filenames=True,
+            instance_data_dir="/data",
+            cache_dir="cache",
+            model=MagicMock(),
+        )
+
+        generated = vae_cache.generate_vae_cache_filename("/data/image1.png")[0]
+
+        self.assertEqual(
+            generated,
+            "cache/" + sha256("image1".encode()).hexdigest() + ".dense-anchor-v1.pt",
+        )
+
+    @patch("simpletuner.helpers.caching.vae.StateTracker.get_args")
+    def test_filename_mapping(self, get_args):
+        get_args.return_value = SimpleNamespace(sapiens2_dense_anchor_enabled=False)
         # Test cases - hash_filenames is always True in production
         test_cases = [
             # 0 Filepath ends with .pt (no change expected in the path)
