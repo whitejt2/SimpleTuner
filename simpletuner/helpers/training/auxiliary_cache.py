@@ -149,6 +149,14 @@ class AtomicTensorCache:
             raise CacheCorruptionError("tensor cache checksum does not match its payload")
         return target.detach().requires_grad_(False)
 
+    def read_for_rebuild(self, key: AuxiliaryCacheKey) -> tuple[torch.Tensor | None, bool]:
+        """Read an entry while allowing rank zero to atomically replace proven corruption."""
+
+        try:
+            return self.read(key), False
+        except CacheCorruptionError:
+            return None, True
+
 
 class ProgressHeartbeat(AbstractContextManager):
     """Emit progress snapshots throughout a potentially blocking operation."""
