@@ -647,6 +647,48 @@ class Trainer:
                 logger.warning("Unable to sample CUDA memory diagnostics: %s", error)
         return enriched
 
+    @staticmethod
+    def _sfad_step_metrics(batch: Mapping[str, Any]) -> dict[str, float]:
+        """Return a bounded, scalar-only sFAD payload for tracker diagnostics."""
+
+        raw_metrics = batch.get("sfad/metrics") if isinstance(batch, Mapping) else None
+        variants = batch.get("sfad/selected_variants") if isinstance(batch, Mapping) else None
+        if not isinstance(raw_metrics, Mapping) or not raw_metrics:
+            return {}
+
+        allowed = (
+            "total_captions",
+            "active_captions",
+            "dropped_tokens",
+            "protected_phrase_hits",
+            "skipped_captions",
+            "output_tokens",
+            "effective_strength",
+        )
+        result: dict[str, float] = {}
+        for name in allowed:
+            value = raw_metrics.get(f"sfad/{name}")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+                result[f"sfad/{name}"] = float(value)
+
+        total = result.get("sfad/total_captions", 0.0)
+        if total > 0:
+            active = result.get("sfad/active_captions", 0.0)
+            skipped = result.get("sfad/skipped_captions", 0.0)
+            result["sfad/active_rate"] = active / total
+            result["sfad/skipped_rate"] = skipped / total
+            result["sfad/dropped_tokens_per_caption"] = result.get("sfad/dropped_tokens", 0.0) / total
+            result["sfad/protected_hits_per_caption"] = result.get("sfad/protected_phrase_hits", 0.0) / total
+
+        if isinstance(variants, Mapping):
+            for key, value in variants.items():
+                match = re.fullmatch(r"variant_(\d+)", str(key))
+                if not match or int(match.group(1)) >= 64:
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+                    result[f"sfad/variant_{int(match.group(1))}"] = float(value)
+        return result
+
     def _emit_training_diagnostics(
         self,
         *,
@@ -7516,6 +7558,7 @@ class Trainer:
                         wandb_logs["diffusion_loss"] = self.train_diffusion_loss
                     if loss_logs is not None:
                         wandb_logs.update(loss_logs)
+                    wandb_logs.update(self._sfad_step_metrics(prepared_batch))
                     self._update_grad_metrics(wandb_logs, is_regularisation_data=is_regularisation_data)
                     if self.validation is not None and hasattr(self.validation, "evaluation_result"):
                         eval_result = self.validation.get_eval_result()

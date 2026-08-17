@@ -2984,3 +2984,7 @@ options:
   --sana_complex_human_instruction SANA_COMPLEX_HUMAN_INSTRUCTION
                         Complex human instruction for Sana model training
 ```
+
+### sFAD オプション
+
+sFAD は既定で無効です。正式なフィールド名は `sfad_` で始まり、`sfad_variant_count` は元キャプションを含む 1～64、`sfad_statistics_scope` は `dataset` または `caption` です。有効化時は `caption_dropout_probability=0` にしてください。事前計算時間とキャッシュ量は増えますが、学習中の選択コストはごく小さいです。

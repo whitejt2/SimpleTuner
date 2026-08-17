@@ -1461,3 +1461,9 @@ Para modelos de Stable Diffusion 1.5 / 2.0-base (512px), el siguiente mapeo func
     "0.6": [576, 960]
 }
 ```
+
+## Abandono semántico según frecuencia (sFAD)
+
+sFAD crea variantes deterministas de los pies de foto en la caché de embeddings. Se activa por conjunto de imágenes o vídeo con `sfad_caption_dropout_enabled`; `caption_dropout_probability` debe ser cero. Las frases protegidas se comparan por límites de tokens y gana la coincidencia más larga. El texto pegado en la vista previa privada nunca se guarda.
+
+El ámbito `dataset` usa estadísticas acotadas del conjunto (incluido el manifiesto determinista para streaming de Hugging Face); `caption` calcula cada pie por separado. `sfad_max_tokens`, `sfad_max_pairs` y `sfad_variant_count` limitan memoria y almacenamiento. La selección depende de muestra, época, paso y semilla, por lo que es estable entre rangos y reanudaciones exactas.

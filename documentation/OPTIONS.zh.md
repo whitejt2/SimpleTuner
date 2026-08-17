@@ -2983,3 +2983,7 @@ options:
   --sana_complex_human_instruction SANA_COMPLEX_HUMAN_INSTRUCTION
                         Complex human instruction for Sana model training
 ```
+
+### sFAD 选项
+
+sFAD 默认关闭。其规范字段均以 `sfad_` 开头；`sfad_variant_count` 可设为 1–64（包含原始标题），`sfad_statistics_scope` 仅接受 `dataset` 或 `caption`。启用时请设置 `caption_dropout_probability=0`。预计算会增加首次准备时间和缓存占用，但训练热路径中的选择开销很小。

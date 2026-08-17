@@ -170,6 +170,35 @@
                     </div>
                 </div>
                 <div class="dataset-subgroup mt-3"
+                     x-show="['image', 'video'].includes(dataset.dataset_type)">
+                    <div class="dataset-subgroup-title">Semantic Frequency-Aware Dropout (sFAD)</div>
+                    <div class="form-check form-switch mb-2">
+                        <input class="form-check-input" type="checkbox"
+                               :id="`dataset-sfad-${datasetSafeId(dataset)}`"
+                               x-model="dataset.sfad_caption_dropout_enabled" @change="markAsUnsaved()">
+                        <label class="form-check-label" :for="`dataset-sfad-${datasetSafeId(dataset)}`">Enable deterministic sFAD variants</label>
+                    </div>
+                    <div x-show="dataset.sfad_caption_dropout_enabled" x-cloak>
+                        <div class="alert alert-warning py-2 small" x-show="Number(dataset.caption_dropout_probability || 0) !== 0">Ordinary caption dropout must be zero while sFAD is enabled.</div>
+                        <div class="row g-2">
+                            <div class="col-md-8"><label class="form-label small">Protected phrases</label><textarea class="form-control form-control-sm" rows="3" x-model="dataset.sfad_protected_phrases" @input="markAsUnsaved()" placeholder="One phrase per line; longer overlapping phrases win"></textarea></div>
+                            <div class="col-md-4"><label class="form-label small">Statistics scope</label><select class="form-select form-select-sm" x-model="dataset.sfad_statistics_scope" @change="markAsUnsaved()"><option value="dataset">Dataset frequency</option><option value="caption">Per-caption frequency</option></select><div class="form-check mt-2"><input class="form-check-input" type="checkbox" :id="`dataset-sfad-case-${datasetSafeId(dataset)}`" x-model="dataset.sfad_case_sensitive" @change="markAsUnsaved()"><label class="form-check-label small" :for="`dataset-sfad-case-${datasetSafeId(dataset)}`">Case-sensitive</label></div></div>
+                            <div class="col-md-2"><label class="form-label small">Min p</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="dataset.sfad_p_min" @input="markAsUnsaved()"></div>
+                            <div class="col-md-2"><label class="form-label small">Max p</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="dataset.sfad_p_max" @input="markAsUnsaved()"></div>
+                            <div class="col-md-2"><label class="form-label small">Alpha</label><input type="number" min="0" step="0.1" class="form-control form-control-sm" x-model.number="dataset.sfad_alpha" @input="markAsUnsaved()"></div>
+                            <div class="col-md-2"><label class="form-label small">Center</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="dataset.sfad_center" @input="markAsUnsaved()"></div>
+                            <div class="col-md-2"><label class="form-label small">Beta</label><input type="number" min="0" step="0.1" class="form-control form-control-sm" x-model.number="dataset.sfad_beta" @input="markAsUnsaved()"></div>
+                            <div class="col-md-2"><label class="form-label small">Variants</label><input type="number" min="1" max="64" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_variant_count" @input="markAsUnsaved()"></div>
+                            <div class="col-md-3"><label class="form-label small">Warmup</label><input type="number" min="0" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_warmup_steps" @input="markAsUnsaved()"></div>
+                            <div class="col-md-3"><label class="form-label small">Full strength</label><input type="number" min="0" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_full_strength_steps" @input="markAsUnsaved()"></div>
+                            <div class="col-md-3"><label class="form-label small">Seed</label><input type="number" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_seed" @input="markAsUnsaved()"></div>
+                            <div class="col-md-3"><label class="form-label small">Max tokens</label><input type="number" min="1" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_max_tokens" @input="markAsUnsaved()"></div>
+                            <div class="col-md-3"><label class="form-label small">Max pairs</label><input type="number" min="1" step="1" class="form-control form-control-sm" x-model.number="dataset.sfad_max_pairs" @input="markAsUnsaved()"></div>
+                        </div>
+                        <div class="mt-2 border-top pt-2"><label class="form-label small">Private phrase preview</label><textarea class="form-control form-control-sm" rows="2" x-model="dataset._sfadPreviewCaption" placeholder="Paste a caption; this text is never saved"></textarea><button class="btn btn-sm btn-outline-secondary mt-2" type="button" @click="previewSfadCaption(dataset)">Preview protection</button><div class="form-text" x-show="dataset._sfadPreviewResult" x-text="dataset._sfadPreviewResult?.message" x-cloak></div></div>
+                    </div>
+                </div>
+                <div class="dataset-subgroup mt-3"
                      x-show="dataset.caption_strategy === 'parquet' || dataset.metadata_backend === 'parquet'">
                     <div class="dataset-subgroup-title">Parquet Details</div>
                     <div class="row g-3">

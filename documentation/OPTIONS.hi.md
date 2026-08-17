@@ -2982,3 +2982,7 @@ options:
   --sana_complex_human_instruction SANA_COMPLEX_HUMAN_INSTRUCTION
                         Complex human instruction for Sana model training
 ```
+
+### sFAD विकल्प
+
+sFAD डिफ़ॉल्ट रूप से बंद है। इसके canonical फ़ील्ड `sfad_` से शुरू होते हैं; `sfad_variant_count` 1–64 है और मूल कैप्शन को भी गिनता है, जबकि `sfad_statistics_scope` केवल `dataset` या `caption` स्वीकार करता है। इसे चालू करते समय `caption_dropout_probability=0` रखें। प्री-कम्प्यूट समय और कैश बढ़ते हैं, पर ट्रेनिंग के दौरान चयन का खर्च बहुत कम है।

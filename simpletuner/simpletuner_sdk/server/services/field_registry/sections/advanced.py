@@ -1135,6 +1135,174 @@ def register_advanced_fields(registry: "FieldRegistry") -> None:
         )
     )
 
+    sfad_enabled = [FieldDependency(field="sfad_caption_dropout_enabled", operator="equals", value=True, action="show")]
+    registry._add_field(
+        ConfigField(
+            name="sfad_caption_dropout_enabled",
+            arg_name="--sfad_caption_dropout_enabled",
+            ui_label="Enable sFAD Caption Dropout",
+            field_type=FieldType.CHECKBOX,
+            tab="basic",
+            section="caption_processing",
+            default_value=False,
+            help_text="Precompute deterministic semantic-frequency-aware caption variants while preserving triggers.",
+            tooltip="Experimental and disabled by default. Ordinary caption dropout must be set to zero.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=43,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_protected_phrases",
+            arg_name="--sfad_protected_phrases",
+            ui_label="sFAD Protected Phrases",
+            field_type=FieldType.TEXTAREA,
+            tab="basic",
+            section="caption_processing",
+            default_value="",
+            placeholder="red fox style\n@subject",
+            help_text="Newline- or comma-separated trigger tokens and multi-word phrases that must survive dropout.",
+            tooltip="Matching is token-boundary aware and uses longest-match precedence.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=44,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_case_sensitive",
+            arg_name="--sfad_case_sensitive",
+            ui_label="Case-sensitive sFAD Phrases",
+            field_type=FieldType.CHECKBOX,
+            tab="basic",
+            section="caption_processing",
+            default_value=False,
+            help_text="Require protected phrases to match caption case exactly.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=45,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    for name, label, default_value, order, help_text in (
+        ("sfad_p_min", "sFAD Minimum Drop Probability", 0.0, 46, "Minimum token dropout probability."),
+        ("sfad_p_max", "sFAD Maximum Drop Probability", 0.35, 47, "Maximum token dropout probability."),
+        ("sfad_center", "sFAD Association Center", 0.6, 48, "Association ratio at the sigmoid midpoint."),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.NUMBER,
+                tab="basic",
+                section="caption_processing",
+                default_value=default_value,
+                validation_rules=[
+                    ValidationRule(ValidationRuleType.MIN, value=0.0, message="Must be between 0 and 1"),
+                    ValidationRule(ValidationRuleType.MAX, value=1.0, message="Must be between 0 and 1"),
+                ],
+                help_text=help_text,
+                dependencies=sfad_enabled,
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+            )
+        )
+    registry._add_field(
+        ConfigField(
+            name="sfad_alpha",
+            arg_name="--sfad_alpha",
+            ui_label="sFAD Sigmoid Sharpness",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=12.0,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0.0, message="Must be non-negative")],
+            help_text="Sharpness of semantic-frequency probability shaping.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=49,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    for name, label, default_value, order in (
+        ("sfad_warmup_steps", "sFAD Warmup Steps", 0, 50),
+        ("sfad_full_strength_steps", "sFAD Full-strength Step", 250, 51),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.NUMBER,
+                tab="basic",
+                section="caption_processing",
+                default_value=default_value,
+                validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0, message="Must be non-negative")],
+                help_text="Controls the deterministic sFAD strength schedule.",
+                dependencies=sfad_enabled,
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+            )
+        )
+    registry._add_field(
+        ConfigField(
+            name="sfad_beta",
+            arg_name="--sfad_beta",
+            ui_label="sFAD Ramp Curvature",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=6.0,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0.0, message="Must be non-negative")],
+            help_text="Curvature of the exponential warmup toward full strength.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=52,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_variant_count",
+            arg_name="--sfad_variant_count",
+            ui_label="sFAD Cached Variant Limit",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=4,
+            validation_rules=[
+                ValidationRule(ValidationRuleType.MIN, value=1, message="At least one variant is required"),
+                ValidationRule(ValidationRuleType.MAX, value=64, message="At most 64 variants are supported"),
+            ],
+            help_text="Maximum unique cached embeddings per caption, including the original caption.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=53,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_seed",
+            arg_name="--sfad_seed",
+            ui_label="sFAD Seed",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=0,
+            help_text="Seed used for deterministic variant generation and exact-resume selection.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=54,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+
     # Delete Unwanted Images
     registry._add_field(
         ConfigField(

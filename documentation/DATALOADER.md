@@ -1510,6 +1510,42 @@ For Stable Diffusion 1.5 / 2.0-base (512px) models, the following mapping will w
 }
 ```
 
+## Semantic frequency-aware caption dropout (sFAD)
+
+sFAD builds deterministic caption variants in the text-embedding cache, then
+selects a variant from the sample identity, epoch, optimizer step, and
+`sfad_seed`. Enable it per image or video dataset with
+`sfad_caption_dropout_enabled`. Ordinary `caption_dropout_probability` must be
+zero; combining the two modes is rejected before cache work begins.
+
+Protected phrases accept newline-, comma-, or semicolon-separated values.
+Matching observes token boundaries and resolves overlaps longest-first, so a
+protected `red fox style` wins over `red fox` and `red`. Use the private Dataset
+preview to check matching. Its pasted caption is transient browser state: it is
+not included in the saved dataloader JSON, logs, cache manifests, or Projects.
+
+`sfad_statistics_scope=dataset` estimates token and pair frequency across the
+dataset. Local datasets are scanned normally; Hugging Face streaming uses the
+bounded deterministic manifest. `caption` computes statistics independently
+for each caption. `sfad_max_tokens` and `sfad_max_pairs` bound the heavy-hitter
+tables in either mode.
+
+Text embedding preparation computes up to `sfad_variant_count` unique variants
+per sample, including the original caption. This can multiply text-cache
+storage by that count and makes the first precompute slower, but the training
+hot path only selects already-cached embeddings. Cache keys include the policy,
+dataset/manifest fingerprint, protected phrases, tokenizer, text encoder, and
+model identity; changing any of them builds a new cache identity instead of
+silently reusing stale variants. Interrupted atomic statistics writes are
+validated and rebuilt.
+
+The probability curve is bounded by `sfad_p_min` and `sfad_p_max`, shaped by
+`sfad_alpha` and `sfad_center`, and scheduled from `sfad_warmup_steps` to
+`sfad_full_strength_steps` with `sfad_beta`. Selection is stable across ranks
+and exact resume. Diagnostics report active/skipped rates, protected hits,
+dropped/output token counts, effective strength, and a bounded variant
+distribution to every configured tracker, including W&B.
+
 ## Troubleshooting filtered datasets
 
 When your dataset has fewer usable samples than expected, filtering statistics can help identify the cause.

@@ -1873,6 +1873,47 @@ function trainerComponent() {
             dataset.text_cache_ondemand = this.normalizeBoolean(dataset.text_cache_ondemand);
             dataset.text_cache_disable = this.normalizeBoolean(dataset.text_cache_disable);
 
+            // Semantic frequency-aware dropout (sFAD) is opt-in. Keep every
+            // runtime value explicit so save/reopen and imported JSON behave
+            // identically, while preview state remains transient (`_` prefix).
+            const sfadNumber = (value, fallback) => {
+                const parsed = this._coerceFloat(value);
+                return Number.isFinite(parsed) ? parsed : fallback;
+            };
+            const sfadInteger = (value, fallback) => {
+                const parsed = this._coerceInt(value);
+                return Number.isFinite(parsed) ? parsed : fallback;
+            };
+            dataset.sfad_caption_dropout_enabled = this.normalizeBoolean(dataset.sfad_caption_dropout_enabled);
+            if (
+                dataset.sfad_caption_dropout_enabled
+                && (dataset.caption_dropout_probability === undefined
+                    || dataset.caption_dropout_probability === null
+                    || dataset.caption_dropout_probability === '')
+            ) {
+                // A dataset-level zero cleanly overrides the ordinary global
+                // dropout default without changing other datasets.
+                dataset.caption_dropout_probability = 0;
+            }
+            dataset.sfad_protected_phrases = this._coerceString(dataset.sfad_protected_phrases);
+            dataset.sfad_case_sensitive = this.normalizeBoolean(dataset.sfad_case_sensitive);
+            dataset.sfad_p_min = sfadNumber(dataset.sfad_p_min, 0.0);
+            dataset.sfad_p_max = sfadNumber(dataset.sfad_p_max, 0.35);
+            dataset.sfad_alpha = sfadNumber(dataset.sfad_alpha, 12.0);
+            dataset.sfad_center = sfadNumber(dataset.sfad_center, 0.6);
+            dataset.sfad_warmup_steps = sfadInteger(dataset.sfad_warmup_steps, 0);
+            dataset.sfad_full_strength_steps = sfadInteger(dataset.sfad_full_strength_steps, 250);
+            dataset.sfad_beta = sfadNumber(dataset.sfad_beta, 6.0);
+            dataset.sfad_statistics_scope = ['dataset', 'caption'].includes(dataset.sfad_statistics_scope)
+                ? dataset.sfad_statistics_scope
+                : 'dataset';
+            dataset.sfad_variant_count = sfadInteger(dataset.sfad_variant_count, 4);
+            dataset.sfad_seed = sfadInteger(dataset.sfad_seed, 0);
+            dataset.sfad_max_tokens = sfadInteger(dataset.sfad_max_tokens, 4096);
+            dataset.sfad_max_pairs = sfadInteger(dataset.sfad_max_pairs, 65536);
+            dataset._sfadPreviewCaption = this._coerceString(dataset._sfadPreviewCaption);
+            dataset._sfadPreviewResult = null;
+
             // max_upscale_threshold (nullable float)
             if (dataset.max_upscale_threshold !== undefined && dataset.max_upscale_threshold !== null && dataset.max_upscale_threshold !== '') {
                 dataset.max_upscale_threshold = parseFloat(dataset.max_upscale_threshold);
@@ -2470,6 +2511,49 @@ function trainerComponent() {
                     }
                     cleaned[key] = this.sanitizeValueForSave(value);
                 });
+
+                if (this.normalizeBoolean(cleaned.sfad_caption_dropout_enabled)) {
+                    const addSfadError = (field, message) => {
+                        validationErrors[`${datasetId}.${field}`] = message;
+                    };
+                    if (
+                        cleaned.caption_dropout_probability === undefined
+                        || cleaned.caption_dropout_probability === null
+                        || cleaned.caption_dropout_probability === ''
+                    ) {
+                        cleaned.caption_dropout_probability = 0;
+                    }
+                    const probability = this._coerceFloat(cleaned.caption_dropout_probability);
+                    const pMin = this._coerceFloat(cleaned.sfad_p_min);
+                    const pMax = this._coerceFloat(cleaned.sfad_p_max);
+                    const warmup = this._coerceInt(cleaned.sfad_warmup_steps);
+                    const fullStrength = this._coerceInt(cleaned.sfad_full_strength_steps);
+                    const variants = this._coerceInt(cleaned.sfad_variant_count);
+                    const maxTokens = this._coerceInt(cleaned.sfad_max_tokens);
+                    const maxPairs = this._coerceInt(cleaned.sfad_max_pairs);
+
+                    if (Number.isFinite(probability) && probability !== 0) {
+                        addSfadError('caption_dropout_probability', 'Ordinary caption dropout must be zero when sFAD is enabled');
+                    }
+                    if (!this._coerceString(cleaned.sfad_protected_phrases).trim()) {
+                        addSfadError('sfad_protected_phrases', 'At least one protected phrase is required');
+                    }
+                    if (!Number.isFinite(pMin) || !Number.isFinite(pMax) || pMin < 0 || pMax > 1 || pMin > pMax) {
+                        addSfadError('sfad_p_min', 'sFAD probabilities must satisfy 0 <= minimum <= maximum <= 1');
+                    }
+                    if (!Number.isFinite(warmup) || !Number.isFinite(fullStrength) || warmup < 0 || fullStrength < warmup) {
+                        addSfadError('sfad_full_strength_steps', 'Full-strength step must be at or after warmup');
+                    }
+                    if (!Number.isFinite(variants) || variants < 1 || variants > 64) {
+                        addSfadError('sfad_variant_count', 'Variant count must be between 1 and 64');
+                    }
+                    if (!['dataset', 'caption'].includes(cleaned.sfad_statistics_scope)) {
+                        addSfadError('sfad_statistics_scope', 'Statistics scope must be dataset or caption');
+                    }
+                    if (!Number.isFinite(maxTokens) || maxTokens < 1 || !Number.isFinite(maxPairs) || maxPairs < 1) {
+                        addSfadError('sfad_max_tokens', 'Statistics bounds must be positive integers');
+                    }
+                }
 
                 if (!cleaned.type) {
                     cleaned.type = 'local';
@@ -3901,6 +3985,23 @@ function trainerComponent() {
                     disabled: false,
                     text_cache_ondemand: false,
                     text_cache_disable: false,
+                    sfad_caption_dropout_enabled: false,
+                    sfad_protected_phrases: '',
+                    sfad_case_sensitive: false,
+                    sfad_p_min: 0.0,
+                    sfad_p_max: 0.35,
+                    sfad_alpha: 12.0,
+                    sfad_center: 0.6,
+                    sfad_warmup_steps: 0,
+                    sfad_full_strength_steps: 250,
+                    sfad_beta: 6.0,
+                    sfad_statistics_scope: 'dataset',
+                    sfad_variant_count: 4,
+                    sfad_seed: 0,
+                    sfad_max_tokens: 4096,
+                    sfad_max_pairs: 65536,
+                    _sfadPreviewCaption: '',
+                    _sfadPreviewResult: null,
                     _showAdvanced: false,
                     _connectionStatus: null,
                     _connectionMessage: '',

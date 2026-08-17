@@ -414,6 +414,36 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         self.assertEqual(enriched["quantization"], "nf4-bnb")
         self.assertEqual(enriched["compile_mode"], "eager")
 
+    def test_trainer_flattens_bounded_sfad_batch_metrics_for_all_trackers(self):
+        trainer = object.__new__(Trainer)
+        batch = {
+            "sfad/metrics": {
+                "sfad/total_captions": 4,
+                "sfad/active_captions": 3,
+                "sfad/dropped_tokens": 11,
+                "sfad/protected_phrase_hits": 2,
+                "sfad/skipped_captions": 1,
+                "sfad/output_tokens": 37,
+                "sfad/effective_strength": 0.75,
+            },
+            "sfad/selected_variants": {"variant_0": 1, "variant_1": 2, "variant_3": 1},
+        }
+
+        metrics = trainer._sfad_step_metrics(batch)
+        snapshot = snapshot_from_step_metrics(8, metrics)
+
+        self.assertEqual(metrics["sfad/active_rate"], 0.75)
+        self.assertEqual(metrics["sfad/protected_phrase_hits"], 2.0)
+        self.assertEqual(metrics["sfad/variant_0"], 1.0)
+        self.assertEqual(metrics["sfad/variant_3"], 1.0)
+        self.assertEqual(snapshot.metrics["sfad/active_rate"], 0.75)
+        self.assertEqual(snapshot.metrics["sfad/variant_1"], 2.0)
+
+    def test_trainer_omits_sfad_metrics_when_feature_is_inactive(self):
+        trainer = object.__new__(Trainer)
+
+        self.assertEqual(trainer._sfad_step_metrics({"sfad/metrics": {}, "sfad/selected_variants": {}}), {})
+
     def test_trainer_emits_one_shared_snapshot_to_wandb_and_other_trackers(self):
         wandb_sink = MagicMock()
         tensorboard = FakeTracker("tensorboard")

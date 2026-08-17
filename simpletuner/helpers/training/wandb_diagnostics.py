@@ -343,6 +343,8 @@ def _categorize_metric(name: str) -> tuple[DiagnosticNamespace, str]:
         return DiagnosticNamespace.IDENTITY, normalized.removeprefix("identity_")
     if normalized.startswith("dense_"):
         return DiagnosticNamespace.DENSE, normalized.removeprefix("dense_")
+    if normalized.startswith("sfad/"):
+        return DiagnosticNamespace.SFAD, normalized.removeprefix("sfad/")
     if normalized.endswith("_per_second") or "throughput" in normalized:
         return DiagnosticNamespace.PERFORMANCE, normalized
     if "cache" in normalized:

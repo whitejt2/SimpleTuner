@@ -41,6 +41,7 @@ class DiagnosticNamespace(str, Enum):
     CREPA = "crepa"
     IDENTITY = "identity"
     DENSE = "dense"
+    SFAD = "sfad"
     TIMING = "timing"
     AUXILIARY = "auxiliary"
 

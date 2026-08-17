@@ -1635,6 +1635,23 @@ class ExperimentalProjectsFlowTestCase(_TrainerPageMixin, WebUITestCase):
             scenario,
         )
 
+    def test_sfad_project_links_to_canonical_dataset_control(self) -> None:
+        self.seed_defaults()
+
+        def scenario(driver, _browser):
+            trainer_page = self._trainer_page(driver)
+            trainer_page.navigate_to_trainer()
+            self.dismiss_onboarding(driver)
+            trainer_page.switch_to_projects_tab()
+            trainer_page.select_experimental_project("sfad-caption-dropout")
+            self.assertEqual(trainer_page.experimental_project_detail_count(), 1)
+            trainer_page.open_experimental_project_configuration()
+
+            WebDriverWait(driver, 10).until(lambda d: d.current_url.endswith("?field=sfad_caption_dropout_enabled#datasets"))
+            trainer_page.wait_for_tab("datasets")
+
+        self.for_each_browser("test_sfad_project_links_to_canonical_dataset_control", scenario)
+
 
 class ToastNotificationsTestCase(_TrainerPageMixin, WebUITestCase):
     """Test toast notification behavior."""
@@ -2211,6 +2228,73 @@ class DatasetBuilderViewModeTestCase(_TrainerPageMixin, WebUITestCase):
             self.assertTrue(displayed_status)
 
         self.for_each_browser("test_huggingface_streaming_save_reopen_and_preflight_status", scenario)
+
+    def test_sfad_save_reopen_private_preview_and_longest_match(self) -> None:
+        self.seed_defaults()
+
+        def scenario(driver, _browser):
+            trainer_page = self._trainer_page(driver)
+            datasets_tab = DatasetsTab(driver, base_url=self.base_url)
+            trainer_page.navigate_to_trainer()
+            self.dismiss_onboarding(driver)
+            trainer_page.switch_to_datasets_tab()
+            trainer_page.wait_for_tab("datasets")
+            datasets_tab.add_dataset("image")
+
+            result = driver.execute_async_script(
+                """
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                    const comp = window.dataloaderSectionComponentInstance;
+                    const trainer = window.Alpine.store('trainer');
+                    const dataset = comp.datasets[comp.datasets.length - 1];
+                    Object.assign(dataset, {
+                        id: 'sfad-e2e',
+                        type: 'local',
+                        dataset_type: 'image',
+                        instance_data_dir: '/tmp/sfad-e2e',
+                        sfad_caption_dropout_enabled: true,
+                        sfad_protected_phrases: 'red\\nred fox\\nred fox style',
+                        sfad_statistics_scope: 'dataset',
+                        sfad_variant_count: 6,
+                        sfad_seed: 19,
+                        _sfadPreviewCaption: 'private marker RED FOX STYLE beside red fox portrait'
+                    });
+                    comp.previewSfadCaption(dataset);
+                    const preview = JSON.parse(JSON.stringify(dataset._sfadPreviewResult));
+                    const beforeSave = trainer.prepareDatasetsForSave([dataset])[0];
+                    await comp.saveDatasets({ showToast: false, skipConfirmation: true });
+                    await comp.loadDatasets();
+                    const reopened = comp.datasets.find((item) => item.id === 'sfad-e2e');
+                    const saved = trainer.prepareDatasetsForSave([reopened])[0];
+                    done({ preview, beforeSave, saved, previewAfterReopen: reopened._sfadPreviewCaption });
+                })().catch((error) => done({ error: String(error && (error.stack || error)) }));
+                """
+            )
+
+            self.assertNotIn("error", result)
+            self.assertEqual(result["preview"]["matches"], ["red fox style", "red fox"])
+            self.assertNotIn("private marker", json.dumps(result["preview"]))
+            self.assertNotIn("private marker", json.dumps(result["beforeSave"]))
+            self.assertNotIn("_sfadPreviewCaption", result["saved"])
+            self.assertEqual(result["saved"]["caption_dropout_probability"], 0)
+            self.assertEqual(result["saved"]["sfad_variant_count"], 6)
+            self.assertEqual(result["previewAfterReopen"], "")
+
+            dataset_index = driver.execute_script(
+                "return window.Alpine.store('trainer').datasets.findIndex((item) => item.id === arguments[0]);",
+                "sfad-e2e",
+            )
+            datasets_tab.open_dataset_modal_by_js(dataset_index)
+            datasets_tab.switch_modal_tab("captions")
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".dataset-modal [data-sfad-enabled]"))
+            )
+            self.assertTrue(
+                driver.execute_script("return document.querySelector('.dataset-modal [data-sfad-enabled]').checked;")
+            )
+
+        self.for_each_browser("test_sfad_save_reopen_private_preview_and_longest_match", scenario)
 
     def test_dataset_search(self) -> None:
         """Test searching/filtering datasets."""

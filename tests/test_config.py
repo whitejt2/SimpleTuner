@@ -164,3 +164,34 @@ class WandbArtifactCliTests(__import__("unittest").TestCase):
         self.assertEqual(args.wandb_artifact_retry_delay_seconds, 0.25)
         self.assertTrue(args.wandb_artifact_delete_local_after_upload)
         self.assertEqual(args.wandb_artifact_minimum_local_checkpoints, 2)
+
+
+class SFADCliTests(__import__("unittest").TestCase):
+    def test_generated_parser_exposes_typed_sfad_options_with_safe_defaults(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        required = CrepaProviderCliTests._required_args()
+        defaults = get_argument_parser().parse_args(required)
+        configured = get_argument_parser().parse_args(
+            required
+            + [
+                "--sfad_caption_dropout_enabled",
+                "true",
+                "--sfad_protected_phrases",
+                "red fox style",
+                "--sfad_statistics_scope",
+                "caption",
+                "--sfad_variant_count",
+                "7",
+                "--sfad_p_max",
+                "0.6",
+            ]
+        )
+
+        self.assertFalse(defaults.sfad_caption_dropout_enabled)
+        self.assertEqual(defaults.sfad_statistics_scope, "dataset")
+        self.assertTrue(configured.sfad_caption_dropout_enabled)
+        self.assertEqual(configured.sfad_protected_phrases, "red fox style")
+        self.assertEqual(configured.sfad_statistics_scope, "caption")
+        self.assertEqual(configured.sfad_variant_count, 7)
+        self.assertEqual(configured.sfad_p_max, 0.6)

@@ -1461,3 +1461,9 @@ Para modelos Stable Diffusion 1.5 / 2.0-base (512px), o mapeamento a seguir func
     "0.6": [576, 960]
 }
 ```
+
+## Dropout semântico por frequência (sFAD)
+
+O sFAD cria variantes determinísticas das legendas no cache de embeddings. Ative-o por conjunto de imagens ou vídeos com `sfad_caption_dropout_enabled`; `caption_dropout_probability` deve ser zero. Frases protegidas respeitam limites de tokens e a correspondência mais longa vence. O texto colado na prévia privada nunca é salvo.
+
+O escopo `dataset` usa estatísticas limitadas do conjunto (inclusive o manifesto determinístico para streaming do Hugging Face); `caption` calcula cada legenda separadamente. `sfad_max_tokens`, `sfad_max_pairs` e `sfad_variant_count` limitam memória e armazenamento. A seleção usa amostra, época, passo e semente, permanecendo estável entre ranks e retomadas exatas.

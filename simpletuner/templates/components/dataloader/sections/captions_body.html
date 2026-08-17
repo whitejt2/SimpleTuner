@@ -88,6 +88,73 @@
         </div>
     </div>
 
+    <!-- Semantic frequency-aware caption dropout -->
+    <div class="section-group"
+         x-show="['image', 'video'].includes(editingDataset.dataset_type) && matchesParamFilter('sfad', 'semantic', 'frequency', 'dropout', 'protected', 'phrase', 'variant')"
+         x-cloak>
+        <h6 class="modal-section-title">Semantic Frequency-Aware Dropout (sFAD)</h6>
+        <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox"
+                   :id="'sfad-enabled-' + editingDataset.id"
+                   data-sfad-enabled
+                   x-model="editingDataset.sfad_caption_dropout_enabled"
+                   @change="markAsUnsaved()">
+            <label class="form-check-label small" :for="'sfad-enabled-' + editingDataset.id">Enable deterministic sFAD variants</label>
+        </div>
+        <div x-show="editingDataset.sfad_caption_dropout_enabled" x-cloak>
+            <div class="alert alert-warning py-2 small"
+                 x-show="Number(editingDataset.caption_dropout_probability || 0) !== 0">
+                Ordinary caption dropout must be zero while sFAD is enabled.
+            </div>
+            <div class="row g-2">
+                <div class="col-md-8">
+                    <label class="form-label small">Protected phrases</label>
+                    <textarea class="form-control form-control-sm" rows="3"
+                              x-model="editingDataset.sfad_protected_phrases"
+                              @input="markAsUnsaved()"
+                              placeholder="One phrase per line; longer overlapping phrases win"></textarea>
+                </div>
+                <div class="col-md-4">
+                    <label class="form-label small">Statistics scope</label>
+                    <select class="form-select form-select-sm" x-model="editingDataset.sfad_statistics_scope" @change="markAsUnsaved()">
+                        <option value="dataset">Dataset frequency</option>
+                        <option value="caption">Per-caption frequency</option>
+                    </select>
+                    <div class="form-check mt-2">
+                        <input class="form-check-input" type="checkbox" :id="'sfad-case-' + editingDataset.id"
+                               x-model="editingDataset.sfad_case_sensitive" @change="markAsUnsaved()">
+                        <label class="form-check-label small" :for="'sfad-case-' + editingDataset.id">Case-sensitive phrases</label>
+                    </div>
+                </div>
+                <div class="col-md-2"><label class="form-label small">Min probability</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="editingDataset.sfad_p_min" @input="markAsUnsaved()"></div>
+                <div class="col-md-2"><label class="form-label small">Max probability</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="editingDataset.sfad_p_max" @input="markAsUnsaved()"></div>
+                <div class="col-md-2"><label class="form-label small">Curve alpha</label><input type="number" min="0" step="0.1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_alpha" @input="markAsUnsaved()"></div>
+                <div class="col-md-2"><label class="form-label small">Curve center</label><input type="number" min="0" max="1" step="0.01" class="form-control form-control-sm" x-model.number="editingDataset.sfad_center" @input="markAsUnsaved()"></div>
+                <div class="col-md-2"><label class="form-label small">Schedule beta</label><input type="number" min="0" step="0.1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_beta" @input="markAsUnsaved()"></div>
+                <div class="col-md-2"><label class="form-label small">Variants</label><input type="number" min="1" max="64" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_variant_count" @input="markAsUnsaved()"></div>
+                <div class="col-md-3"><label class="form-label small">Warmup step</label><input type="number" min="0" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_warmup_steps" @input="markAsUnsaved()"></div>
+                <div class="col-md-3"><label class="form-label small">Full-strength step</label><input type="number" min="0" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_full_strength_steps" @input="markAsUnsaved()"></div>
+                <div class="col-md-3"><label class="form-label small">Deterministic seed</label><input type="number" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_seed" @input="markAsUnsaved()"></div>
+                <div class="col-md-3"><label class="form-label small">Max tracked tokens</label><input type="number" min="1" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_max_tokens" @input="markAsUnsaved()"></div>
+                <div class="col-md-3"><label class="form-label small">Max tracked pairs</label><input type="number" min="1" step="1" class="form-control form-control-sm" x-model.number="editingDataset.sfad_max_pairs" @input="markAsUnsaved()"></div>
+            </div>
+            <div class="mt-3 border-top pt-2">
+                <label class="form-label small">Private phrase preview</label>
+                <textarea class="form-control form-control-sm" rows="2"
+                          data-sfad-preview-caption
+                          x-model="editingDataset._sfadPreviewCaption"
+                          placeholder="Paste a caption; this text is never saved"></textarea>
+                <button class="btn btn-sm btn-outline-secondary mt-2" type="button" @click="previewSfadCaption(editingDataset)">Preview protection</button>
+                <div class="form-text" data-sfad-preview-result x-show="editingDataset._sfadPreviewResult" x-cloak>
+                    <span x-text="editingDataset._sfadPreviewResult?.message"></span>
+                    <span x-show="editingDataset._sfadPreviewResult?.matches?.length">
+                        <span class="ms-1" x-text="editingDataset._sfadPreviewResult.matches.join(', ')"></span>
+                    </span>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Parquet Details -->
     <div class="section-group" x-show="(editingDataset.caption_strategy === 'parquet' || editingDataset.metadata_backend === 'parquet') && matchesParamFilter('parquet', 'column', 'filename', 'caption', 'width', 'height', 'fallback', 'identifier', 'extension')" x-cloak>
         <h6 class="modal-section-title">Parquet Configuration</h6>

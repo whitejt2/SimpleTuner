@@ -12,6 +12,7 @@ from simpletuner.helpers.training.sfad import (
     ProtectedPhraseMatcher,
     SFADPolicy,
     SFADCaptionVariant,
+    SFADRuntimeConfig,
     SFADStatisticsArtifact,
     SFADStatisticsBuilder,
     SFADStatisticsCorruptionError,
@@ -61,6 +62,38 @@ class CaptionStatisticsTests(unittest.TestCase):
         invalid = dict(payload, version=SFAD_POLICY_VERSION + 1)
         with self.assertRaisesRegex(ValueError, "version"):
             CaptionStatistics.from_dict(invalid)
+
+
+class SFADRuntimeConfigTests(unittest.TestCase):
+    def test_global_default_is_disabled_and_dataset_values_override_global_values(self):
+        defaults = SFADRuntimeConfig.from_sources(SimpleNamespace())
+        configured = SFADRuntimeConfig.from_sources(
+            SimpleNamespace(
+                sfad_caption_dropout_enabled=True,
+                sfad_protected_phrases="global trigger",
+                sfad_p_max=0.4,
+                sfad_statistics_scope="dataset",
+            ),
+            {
+                "sfad_protected_phrases": "red fox style\n@person",
+                "sfad_p_max": 0.6,
+                "sfad_variant_count": 7,
+                "sfad_statistics_scope": "caption",
+            },
+        )
+
+        self.assertFalse(defaults.enabled)
+        self.assertEqual(defaults.statistics_scope, "dataset")
+        self.assertTrue(configured.enabled)
+        self.assertEqual(configured.protected_phrases, ("red fox style", "@person"))
+        self.assertEqual(configured.p_max, 0.6)
+        self.assertEqual(configured.variant_count, 7)
+        self.assertEqual(configured.statistics_scope, "caption")
+
+    def test_string_false_is_not_treated_as_enabled_and_invalid_scope_is_rejected(self):
+        self.assertFalse(SFADRuntimeConfig.from_sources({"sfad_caption_dropout_enabled": "false"}).enabled)
+        with self.assertRaisesRegex(ValueError, "statistics_scope"):
+            SFADRuntimeConfig.from_sources({"sfad_statistics_scope": "global"})
 
 
 class SFADStatisticsCacheTests(unittest.TestCase):
@@ -412,6 +445,18 @@ class SFADCaptionVariantTests(unittest.TestCase):
         )
 
         self.assertEqual([variant.caption for variant in variants], ["red fox style portrait", "red fox style"])
+
+    def test_original_only_variant_reports_caption_skipped_when_no_trigger_matches(self):
+        variants = build_sfad_caption_variants(
+            "ordinary landscape without the configured subject",
+            sample_id="sample-without-trigger",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=4,
+        )
+
+        self.assertEqual(len(variants), 1)
+        self.assertEqual(variants[0].metrics["sfad/skipped_captions"], 1.0)
 
     def test_selection_is_resume_and_rank_stable_for_epoch_and_global_step(self):
         variants = build_sfad_caption_variants(

@@ -150,6 +150,17 @@ class ExperimentalProjectsServiceTests(unittest.TestCase):
         self.assertEqual(project.canonical_fields[0].name, "crepa_enabled")
         self.assertEqual(project.canonical_fields[0].ui_label, "Enable CREPA")
 
+    def test_sfad_project_uses_enable_field_and_canonical_dataset_deep_link(self):
+        service = self.make_service()
+
+        disabled = service.get_feature("sfad-caption-dropout", {"sfad_caption_dropout_enabled": False})
+        enabled = service.get_feature("sfad-caption-dropout", {"sfad_caption_dropout_enabled": True})
+
+        self.assertFalse(disabled.enabled)
+        self.assertTrue(enabled.enabled)
+        self.assertEqual(enabled.configure_url, "/web/trainer?field=sfad_caption_dropout_enabled#datasets")
+        self.assertEqual(enabled.canonical_fields[0].name, "sfad_caption_dropout_enabled")
+
     def test_probe_receives_copy_so_it_cannot_mutate_active_config(self):
         config = {"model_family": "krea2", "crepa_enabled": True, "nested": {"value": "safe"}}
 

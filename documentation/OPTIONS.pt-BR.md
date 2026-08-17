@@ -2980,3 +2980,7 @@ options:
   --sana_complex_human_instruction SANA_COMPLEX_HUMAN_INSTRUCTION
                         Complex human instruction for Sana model training
 ```
+
+### Opções do sFAD
+
+O sFAD fica desativado por padrão. Seus campos canônicos começam com `sfad_`; `sfad_variant_count` aceita 1–64 e inclui o original, e `sfad_statistics_scope` aceita `dataset` ou `caption`. Ao ativá-lo, use `caption_dropout_probability=0`. A pré-computação aumenta o tempo inicial e o cache, mas a seleção durante o treino tem custo mínimo.

@@ -243,6 +243,7 @@ class SFADRuntimeConfig:
     seed: int = 0
     max_tokens: int = 4096
     max_pairs: int = 65536
+    statistics_scope: str = "dataset"
 
     @staticmethod
     def _boolean(value: Any) -> bool:
@@ -274,6 +275,9 @@ class SFADRuntimeConfig:
     def from_sources(cls, args: Any, backend: Optional[Mapping[str, Any]] = None) -> "SFADRuntimeConfig":
         source = dict(backend or {})
         value = lambda names, default: cls._source_value(args, source, names, default)
+        statistics_scope = str(value(("sfad_statistics_scope",), "dataset")).strip().casefold()
+        if statistics_scope not in {"dataset", "caption"}:
+            raise ValueError("sFAD statistics_scope must be 'dataset' or 'caption'")
         return cls(
             enabled=cls._boolean(value(("sfad_caption_dropout_enabled",), False)),
             protected_phrases=_parse_protected_phrases(
@@ -291,6 +295,7 @@ class SFADRuntimeConfig:
             seed=int(value(("sfad_seed", "sfad_cache_seed"), 0)),
             max_tokens=int(value(("sfad_max_tokens",), 4096)),
             max_pairs=int(value(("sfad_max_pairs",), 65536)),
+            statistics_scope=statistics_scope,
         )
 
     def policy(self) -> "SFADPolicy":
@@ -1000,12 +1005,14 @@ def build_sfad_caption_variants(
     sample_id = str(sample_id)
     policy_fingerprint = policy.fingerprint()
     statistics_fingerprint = statistics.fingerprint()
+    original_tokens = _caption_tokens(caption, case_sensitive=policy.case_sensitive)
+    original_matches = policy.matcher.find_matches(caption)
     original_metrics = {
         "sfad/dropped_tokens": 0.0,
-        "sfad/protected_phrase_hits": float(len(policy.matcher.find_matches(caption))),
-        "sfad/output_tokens": float(len(_caption_tokens(caption, case_sensitive=policy.case_sensitive))),
+        "sfad/protected_phrase_hits": float(len(original_matches)),
+        "sfad/output_tokens": float(len(original_tokens)),
         "sfad/effective_strength": 0.0,
-        "sfad/skipped_captions": 0.0,
+        "sfad/skipped_captions": float(not policy.enabled or not original_tokens or not original_matches),
     }
     variants = [
         SFADCaptionVariant(

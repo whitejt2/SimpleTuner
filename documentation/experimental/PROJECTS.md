@@ -83,7 +83,13 @@ for redaction, offline behavior, crash recovery, shutdown, and deletion gates.
 ### sFAD Caption Dropout
 
 Deterministic semantic-frequency-aware caption dropout with protected trigger
-phrases and fingerprinted text-embedding variants.
+phrases and fingerprinted text-embedding variants. Configure links to the
+canonical Dataset caption controls; Projects stores no raw captions or paths.
+The private longest-match preview is never persisted. Dataset-wide statistics
+also support bounded Hugging Face streaming manifests, while caption scope
+avoids a dataset scan. Variant selection is stable across ranks and exact
+resume, and the shared diagnostics pipeline reports bounded sFAD metrics to
+W&B and other configured trackers. See [the dataloader guide](../DATALOADER.md#semantic-frequency-aware-caption-dropout-sfad).
 
 ### LoRA Weight Noise
 

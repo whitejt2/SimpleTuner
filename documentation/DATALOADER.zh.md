@@ -1461,3 +1461,9 @@ SimpleTuner 首次启动时，会生成分辨率专用的纵横比映射列表�
     "0.6": [576, 960]
 }
 ```
+
+## 语义频率感知标题丢弃（sFAD）
+
+sFAD 会在文本嵌入缓存中创建确定性的标题变体。可通过 `sfad_caption_dropout_enabled` 为图像或视频数据集启用；此时 `caption_dropout_probability` 必须为零。受保护短语按词元边界匹配，重叠时采用最长匹配。粘贴到私密预览中的标题不会被保存。
+
+`dataset` 范围使用有界的全数据集统计（包括 Hugging Face 流式数据的确定性清单）；`caption` 则逐条计算。`sfad_max_tokens`、`sfad_max_pairs` 和 `sfad_variant_count` 限制内存与存储。变体选择由样本、轮次、步骤和种子决定，因此在不同 rank 和精确续训中保持稳定。

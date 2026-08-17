@@ -1106,6 +1106,7 @@ def collate_fn(batch):
     sfad_variant_distribution: Counter[str] = Counter()
     sfad_metrics: Counter[str] = Counter()
     if sfad_runtime and sfad_runtime.get("enabled"):
+        sfad_metrics["sfad/total_captions"] = len(captions)
         current_epoch = int(StateTracker.get_epoch() or 0)
         current_step = int(StateTracker.get_global_step() or 0)
         sfad_policy = SFADPolicy.from_dict(sfad_runtime["policy"])
@@ -1124,6 +1125,8 @@ def collate_fn(batch):
             sfad_selected_variants[index] = selected_variant
             sfad_variant_distribution[f"variant_{selected_variant.variant_index}"] += 1
             sfad_metrics.update(selected_variant.metrics)
+            if float(selected_variant.metrics.get("sfad/dropped_tokens", 0.0)) > 0:
+                sfad_metrics["sfad/active_captions"] += 1
             sfad_metrics["sfad/effective_strength"] = sfad_policy.strength(current_step)
     text_embed_cache = None
     if uses_text_embeddings_cache:

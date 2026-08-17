@@ -553,6 +553,62 @@ def register_data_fields(registry: "FieldRegistry") -> None:
         )
     )
 
+    sfad_enabled = [FieldDependency(field="sfad_caption_dropout_enabled", operator="equals", value=True, action="show")]
+    registry._add_field(
+        ConfigField(
+            name="sfad_statistics_scope",
+            arg_name="--sfad_statistics_scope",
+            ui_label="sFAD Statistics Scope",
+            field_type=FieldType.SELECT,
+            tab="basic",
+            section="caption_processing",
+            default_value="dataset",
+            choices=[
+                {"value": "dataset", "label": "Entire dataset / bounded manifest"},
+                {"value": "caption", "label": "Each caption independently"},
+            ],
+            help_text="Choose whether frequency statistics span the finite dataset selection or each caption alone.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=3,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_max_tokens",
+            arg_name="--sfad_max_tokens",
+            ui_label="sFAD Statistics Token Limit",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=4096,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=1, message="Must be positive")],
+            help_text="Strict memory bound for tracked document-frequency tokens.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sfad_max_pairs",
+            arg_name="--sfad_max_pairs",
+            ui_label="sFAD Statistics Pair Limit",
+            field_type=FieldType.NUMBER,
+            tab="basic",
+            section="caption_processing",
+            default_value=65536,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=1, message="Must be positive")],
+            help_text="Strict memory bound for tracked token co-occurrence pairs.",
+            dependencies=sfad_enabled,
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=5,
+            documentation="OPTIONS.md#semantic-frequency-aware-caption-dropout-sfad",
+        )
+    )
+
     # Tokenizer Max Length (Danger mode only)
     registry._add_field(
         ConfigField(

@@ -173,6 +173,98 @@ const createDatasetManager = () => ({
         const { auth_token, dataset_config, dataset_config_name, ...cleaned } = normalized;
         return { ...cleaned, huggingface };
     },
+
+    normalizeSfadDataset(dataset) {
+        const normalized = { ...dataset };
+        const numberOr = (value, fallback) => {
+            const parsed = Number(value);
+            return Number.isFinite(parsed) ? parsed : fallback;
+        };
+        normalized.sfad_caption_dropout_enabled = normalized.sfad_caption_dropout_enabled === true;
+        if (normalized.sfad_caption_dropout_enabled && normalized.caption_dropout_probability == null) {
+            normalized.caption_dropout_probability = 0;
+        }
+        normalized.sfad_protected_phrases = String(normalized.sfad_protected_phrases || '');
+        normalized.sfad_case_sensitive = normalized.sfad_case_sensitive === true;
+        normalized.sfad_p_min = numberOr(normalized.sfad_p_min, 0);
+        normalized.sfad_p_max = numberOr(normalized.sfad_p_max, 0.35);
+        normalized.sfad_alpha = numberOr(normalized.sfad_alpha, 12);
+        normalized.sfad_center = numberOr(normalized.sfad_center, 0.6);
+        normalized.sfad_warmup_steps = numberOr(normalized.sfad_warmup_steps, 0);
+        normalized.sfad_full_strength_steps = numberOr(normalized.sfad_full_strength_steps, 250);
+        normalized.sfad_beta = numberOr(normalized.sfad_beta, 6);
+        normalized.sfad_statistics_scope = ['dataset', 'caption'].includes(normalized.sfad_statistics_scope)
+            ? normalized.sfad_statistics_scope
+            : 'dataset';
+        normalized.sfad_variant_count = numberOr(normalized.sfad_variant_count, 4);
+        normalized.sfad_seed = numberOr(normalized.sfad_seed, 0);
+        normalized.sfad_max_tokens = numberOr(normalized.sfad_max_tokens, 4096);
+        normalized.sfad_max_pairs = numberOr(normalized.sfad_max_pairs, 65536);
+        normalized._sfadPreviewCaption = String(normalized._sfadPreviewCaption || '');
+        normalized._sfadPreviewResult = normalized._sfadPreviewResult || null;
+        return normalized;
+    },
+
+    prepareSfadForSave(dataset) {
+        const normalized = this.normalizeSfadDataset(dataset);
+        const cleaned = Object.fromEntries(Object.entries(normalized).filter(([key]) => !key.startsWith('_')));
+        const errors = [];
+        if (cleaned.sfad_caption_dropout_enabled) {
+            if (Number(cleaned.caption_dropout_probability || 0) !== 0) {
+                errors.push('Ordinary caption dropout must be zero when sFAD is enabled');
+            }
+            if (!cleaned.sfad_protected_phrases.trim()) errors.push('At least one protected phrase is required');
+            if (cleaned.sfad_p_min < 0 || cleaned.sfad_p_max > 1 || cleaned.sfad_p_min > cleaned.sfad_p_max) {
+                errors.push('sFAD probabilities must satisfy 0 <= minimum <= maximum <= 1');
+            }
+            if (cleaned.sfad_warmup_steps < 0 || cleaned.sfad_full_strength_steps < cleaned.sfad_warmup_steps) {
+                errors.push('sFAD full-strength step must be at or after warmup');
+            }
+            if (cleaned.sfad_variant_count < 1 || cleaned.sfad_variant_count > 64) {
+                errors.push('sFAD variant count must be between 1 and 64');
+            }
+        }
+        return errors.length ? { ...cleaned, _validationErrors: errors } : cleaned;
+    },
+
+    previewSfadCaption(dataset) {
+        const caption = String(dataset._sfadPreviewCaption || '');
+        const phrases = String(dataset.sfad_protected_phrases || '')
+            .split(/[\n,;]+/)
+            .map((phrase) => phrase.trim())
+            .filter(Boolean)
+            .sort((left, right) => right.length - left.length);
+        const normalize = (value) => dataset.sfad_case_sensitive
+            ? value.normalize('NFKC')
+            : value.normalize('NFKC').toLocaleLowerCase();
+        const tokenize = (value) => Array.from(
+            normalize(value).matchAll(/[@#]?[\p{L}\p{M}\p{N}_]+(?:['’.-][\p{L}\p{M}\p{N}_]+)*/gu),
+            (match) => ({ token: match[0], start: match.index, end: match.index + match[0].length })
+        );
+        const normalizedCaption = normalize(caption);
+        const captionTokens = tokenize(caption);
+        const candidates = phrases
+            .map((phrase, order) => ({ phrase, order, tokens: tokenize(phrase).map((entry) => entry.token) }))
+            .filter((candidate) => candidate.tokens.length > 0)
+            .sort((left, right) => right.tokens.length - left.tokens.length || left.order - right.order);
+        const matches = [];
+        let index = 0;
+        while (index < captionTokens.length) {
+            const selected = candidates.find((candidate) =>
+                candidate.tokens.every((token, offset) => captionTokens[index + offset]?.token === token)
+                && candidate.tokens.slice(0, -1).every((_, offset) => /^\s+$/u.test(
+                    normalizedCaption.slice(captionTokens[index + offset].end, captionTokens[index + offset + 1].start)
+                ))
+            );
+            if (!selected) {
+                index += 1;
+                continue;
+            }
+            matches.push(selected.phrase);
+            index += selected.tokens.length;
+        }
+        return { matches, protectedCount: matches.length };
+    },
 });
 
 describe('Dataset Management', () => {
@@ -491,6 +583,88 @@ describe('Dataset Builder View Mode', () => {
             expect(trainer).toContain('huggingface.streaming_manifest_sample_limit');
             expect(storage).toContain('editingDataset.streaming_manifest_refresh');
             expect(storage).toContain('_connectionDetails.streaming_manifest');
+        });
+    });
+
+    describe('sFAD caption dropout', () => {
+        test('save and reopen preserve bounded settings without transient preview text', () => {
+            const original = {
+                id: 'sfad-data',
+                type: 'local',
+                dataset_type: 'image',
+                instance_data_dir: '/datasets/private',
+                caption_dropout_probability: 0,
+                sfad_caption_dropout_enabled: true,
+                sfad_protected_phrases: 'red fox style\n@person',
+                sfad_p_min: 0.05,
+                sfad_p_max: 0.4,
+                sfad_statistics_scope: 'dataset',
+                sfad_variant_count: 6,
+                sfad_seed: 19,
+                _sfadPreviewCaption: 'private preview caption',
+            };
+
+            const saved = manager.prepareSfadForSave(original);
+            const reopened = manager.normalizeSfadDataset(saved);
+
+            expect(saved.sfad_caption_dropout_enabled).toBe(true);
+            expect(saved.sfad_variant_count).toBe(6);
+            expect(saved).not.toHaveProperty('_sfadPreviewCaption');
+            expect(JSON.stringify(saved)).not.toContain('private preview caption');
+            expect(reopened.sfad_protected_phrases).toBe('red fox style\n@person');
+        });
+
+        test('validation rejects ordinary dropout conflicts and preview uses longest phrase', () => {
+            const dataset = manager.normalizeSfadDataset({
+                sfad_caption_dropout_enabled: true,
+                caption_dropout_probability: 0.1,
+                sfad_protected_phrases: 'red\nred fox\nred fox style',
+                sfad_p_min: 0,
+                sfad_p_max: 0.35,
+                sfad_warmup_steps: 0,
+                sfad_full_strength_steps: 250,
+                sfad_variant_count: 4,
+                _sfadPreviewCaption: 'portrait of RED FOX STYLE beside red fox in infrared light',
+            });
+
+            const result = manager.prepareSfadForSave(dataset);
+            const preview = manager.previewSfadCaption(dataset);
+
+            expect(result._validationErrors).toContain('Ordinary caption dropout must be zero when sFAD is enabled');
+            expect(preview.matches).toEqual(['red fox style', 'red fox']);
+            expect(JSON.stringify(preview)).not.toContain(dataset._sfadPreviewCaption);
+        });
+
+        test('enabled defaults override ordinary dropout and preview observes token boundaries', () => {
+            const dataset = manager.normalizeSfadDataset({
+                sfad_caption_dropout_enabled: true,
+                sfad_protected_phrases: 'red',
+                _sfadPreviewCaption: 'infrared portrait',
+            });
+
+            expect(dataset.caption_dropout_probability).toBe(0);
+            expect(manager.previewSfadCaption(dataset).matches).toEqual([]);
+            dataset.sfad_protected_phrases = 'red fox';
+            dataset._sfadPreviewCaption = 'red,fox portrait';
+            expect(manager.previewSfadCaption(dataset).matches).toEqual([]);
+        });
+
+        test('trainer and dataset templates expose canonical controls and private preview', () => {
+            const root = path.resolve(__dirname, '..', '..');
+            const trainer = fs.readFileSync(path.join(root, 'simpletuner/templates/trainer_htmx.html'), 'utf8');
+            const captions = fs.readFileSync(
+                path.join(root, 'simpletuner/templates/components/dataloader/sections/captions_body.html'),
+                'utf8'
+            );
+            const component = fs.readFileSync(
+                path.join(root, 'simpletuner/static/js/dataloader-section-component.js'),
+                'utf8'
+            );
+
+            expect(trainer).toContain('sfad_statistics_scope');
+            expect(captions).toContain('editingDataset.sfad_caption_dropout_enabled');
+            expect(captions).toContain('editingDataset._sfadPreviewCaption');
+            expect(component).toContain('previewSfadCaption(dataset)');
         });
     });
 });

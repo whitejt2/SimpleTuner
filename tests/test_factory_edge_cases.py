@@ -449,6 +449,55 @@ class TestFactoryEdgeCases(unittest.TestCase):
         self.assertEqual(len(runtime["variants"]), 1)
         self.assertLessEqual(len(next(iter(runtime["variants"].values()))), 4)
 
+    def test_sfad_rejects_ordinary_caption_dropout_before_cache_work(self):
+        from simpletuner.helpers.data_backend.factory import FactoryRegistry
+
+        factory = FactoryRegistry.__new__(FactoryRegistry)
+        factory.args = SimpleNamespace(
+            caption_dropout_probability=0.1,
+            sfad_caption_dropout_enabled=True,
+            sfad_protected_phrases=["trigger"],
+            sfad_variant_count=4,
+        )
+        init_backend = {"id": "image-dataset", "config": {}, "data_backend": SimpleNamespace(streaming=False)}
+
+        with self.assertRaisesRegex(ValueError, "cannot be combined with caption_dropout_probability"):
+            factory._prepare_sfad_runtime({}, init_backend, ["trigger portrait"], ["sample.png"])
+
+        self.assertNotIn("sfad_runtime", init_backend)
+
+    def test_sfad_caption_scope_skips_dataset_statistics_artifact(self):
+        from simpletuner.helpers.data_backend.factory import FactoryRegistry
+
+        factory = FactoryRegistry.__new__(FactoryRegistry)
+        factory.args = SimpleNamespace(
+            output_dir=self.temp_dir,
+            caption_dropout_probability=0.0,
+            sfad_caption_dropout_enabled=True,
+            sfad_protected_phrases=["trigger"],
+            sfad_statistics_scope="caption",
+            sfad_variant_count=2,
+        )
+        factory.accelerator = None
+        factory.model = SimpleNamespace(config=SimpleNamespace(model_family="test"))
+        factory.text_encoders = []
+        factory.tokenizers = []
+        init_backend = {
+            "id": "image-dataset",
+            "config": {},
+            "instance_data_dir": "dataset",
+            "data_backend": SimpleNamespace(streaming=False),
+        }
+
+        with patch("simpletuner.helpers.data_backend.factory.SFADStatisticsBuilder") as builder:
+            runtime = factory._prepare_sfad_runtime(
+                {}, init_backend, ["trigger portrait", "trigger landscape"], ["dataset/a.png", "dataset/b.png"]
+            )
+
+        builder.assert_not_called()
+        self.assertEqual(runtime["statistics_scope"], "caption")
+        self.assertEqual(len(runtime["variants"]), 2)
+
     def test_deferred_text_embed_precompute_splits_full_dataset_records_between_processes(self):
         from simpletuner.helpers.data_backend.factory import FactoryRegistry
         from simpletuner.helpers.models.common import TextEmbedCacheKey

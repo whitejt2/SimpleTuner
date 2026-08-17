@@ -142,6 +142,7 @@ from simpletuner.helpers.training.multi_process import _get_rank as get_rank
 from simpletuner.helpers.training.multi_process import rank_info, should_log
 from simpletuner.helpers.training.sfad import (
     MAX_SFAD_VARIANTS,
+    CaptionStatistics,
     SFADRuntimeConfig,
     SFADStatisticsBuilder,
     SFADStatisticsSpec,
@@ -3717,45 +3718,52 @@ class FactoryRegistry:
             max_pairs=config.max_pairs,
             streaming_manifest_fingerprint=manifest_fingerprint,
         )
-        output_dir = Path(getattr(self.args, "output_dir"))
-        destination = output_dir / "cache" / "sfad" / f"{dataset_id}-{spec.fingerprint()}.json"
+        artifact = None
+        if config.statistics_scope == "dataset":
+            output_dir = Path(getattr(self.args, "output_dir"))
+            destination = output_dir / "cache" / "sfad" / f"{dataset_id}-{spec.fingerprint()}.json"
 
-        def heartbeat(event):
-            info_log(
-                f"(id={dataset_id}) sFAD statistics pass {event.get('pass')} processed "
-                f"{event.get('processed', 0)} records."
-            )
+            def heartbeat(event):
+                info_log(
+                    f"(id={dataset_id}) sFAD statistics pass {event.get('pass')} processed "
+                    f"{event.get('processed', 0)} records."
+                )
 
-        builder = SFADStatisticsBuilder(lambda: iter(records), heartbeat=heartbeat)
-        if self.accelerator is not None and hasattr(self.accelerator, "is_main_process"):
-            artifact = builder.build_distributed(destination, spec, accelerator=self.accelerator)
-        else:
-            artifact = builder.build_or_load(destination, spec)
+            builder = SFADStatisticsBuilder(lambda: iter(records), heartbeat=heartbeat)
+            if self.accelerator is not None and hasattr(self.accelerator, "is_main_process"):
+                artifact = builder.build_distributed(destination, spec, accelerator=self.accelerator)
+            else:
+                artifact = builder.build_or_load(destination, spec)
         policy = config.policy()
         encoder_fingerprint = text_embedding_cache_fingerprint(
             self.model, getattr(self, "text_encoders", ()), getattr(self, "tokenizers", ())
         )
-        variants = {
-            sample_id: [
+        variants = {}
+        for sample_id, caption in records:
+            if config.statistics_scope == "caption":
+                statistics = CaptionStatistics(case_sensitive=config.case_sensitive)
+                statistics.observe(caption)
+            else:
+                statistics = artifact.statistics
+            variants[sample_id] = [
                 variant.to_dict()
                 for variant in build_sfad_caption_variants(
                     caption,
                     sample_id=sample_id,
                     policy=policy,
-                    statistics=artifact.statistics,
+                    statistics=statistics,
                     variant_count=config.variant_count,
                     encoder_fingerprint=encoder_fingerprint,
                 )
             ]
-            for sample_id, caption in records
-        }
         runtime = {
             "enabled": True,
             "seed": config.seed,
             "policy": policy.to_dict(),
-            "statistics_fingerprint": artifact.statistics.fingerprint(),
+            "statistics_fingerprint": (artifact.statistics.fingerprint() if artifact is not None else spec.fingerprint()),
             "spec_fingerprint": spec.fingerprint(),
             "encoder_fingerprint": encoder_fingerprint,
+            "statistics_scope": config.statistics_scope,
             "variants": variants,
         }
         init_backend["sfad_runtime"] = runtime

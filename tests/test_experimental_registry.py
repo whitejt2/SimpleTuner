@@ -136,6 +136,25 @@ class ExperimentalRegistryTests(unittest.TestCase):
             self.assertIn(field_name, feature.field_names)
             self.assertIsNotNone(self.field_registry.get_field(field_name))
 
+    def test_sfad_entry_exposes_canonical_disabled_fields_and_dataset_navigation(self):
+        feature = self.registry.get("sfad-caption-dropout")
+
+        self.assertEqual(feature.enable_field, "sfad_caption_dropout_enabled")
+        self.assertEqual(feature.canonical_tab, "datasets")
+        for field_name in (
+            "sfad_caption_dropout_enabled",
+            "sfad_protected_phrases",
+            "sfad_p_min",
+            "sfad_p_max",
+            "sfad_statistics_scope",
+            "sfad_variant_count",
+            "sfad_seed",
+        ):
+            self.assertIn(field_name, feature.field_names)
+            field = self.field_registry.get_field(field_name)
+            self.assertIsNotNone(field)
+        self.assertFalse(self.field_registry.get_field("sfad_caption_dropout_enabled").default_value)
+
 
 if __name__ == "__main__":
     unittest.main()

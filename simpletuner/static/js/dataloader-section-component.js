@@ -1112,6 +1112,15 @@ function dataloaderSectionComponent() {
             if (response.ok) {
                 trainer.hasUnsavedChanges = false;
                 trainer.datasetValidationErrors = {};
+                // The sFAD preview is deliberately ephemeral. Clear it as soon
+                // as a save succeeds so private pasted captions do not linger
+                // in the long-lived Alpine store or appear after a soft reload.
+                for (const dataset of trainer.datasets || []) {
+                    if (dataset && typeof dataset === 'object') {
+                        dataset._sfadPreviewCaption = '';
+                        dataset._sfadPreviewResult = null;
+                    }
+                }
                 const result = await response.json();
                 let message = 'Dataset configuration saved';
                 if (result.backupPath) {
@@ -1385,6 +1394,62 @@ function dataloaderSectionComponent() {
         return value.split(/[,\s]+/)
             .map((token) => token.trim())
             .filter((token) => token.length > 0);
+    },
+    previewSfadCaption(dataset) {
+        if (!dataset) {
+            return;
+        }
+        const caption = typeof dataset._sfadPreviewCaption === 'string'
+            ? dataset._sfadPreviewCaption
+            : '';
+        const rawPhrases = typeof dataset.sfad_protected_phrases === 'string'
+            ? dataset.sfad_protected_phrases
+                .split(/[\r\n,;]+/)
+                .map((phrase) => phrase.trim())
+                .filter((phrase, index, values) => phrase && values.indexOf(phrase) === index)
+            : [];
+        const normalize = dataset.sfad_case_sensitive
+            ? (value) => value.normalize('NFKC')
+            : (value) => value.normalize('NFKC').toLocaleLowerCase();
+        const tokenize = (value) => Array.from(
+            normalize(value).matchAll(/[@#]?[\p{L}\p{M}\p{N}_]+(?:['’.-][\p{L}\p{M}\p{N}_]+)*/gu),
+            (match) => ({ token: match[0], start: match.index, end: match.index + match[0].length })
+        );
+        const normalizedCaption = normalize(caption);
+        const captionTokens = tokenize(caption);
+        const candidates = rawPhrases
+            .map((phrase, order) => ({ phrase, order, tokens: tokenize(phrase).map((entry) => entry.token) }))
+            .filter((candidate) => candidate.tokens.length > 0)
+            .sort((left, right) => right.tokens.length - left.tokens.length || left.order - right.order);
+        const matches = [];
+        let index = 0;
+        while (index < captionTokens.length) {
+            const selected = candidates.find((candidate) =>
+                candidate.tokens.every((token, offset) => captionTokens[index + offset]?.token === token)
+                && candidate.tokens.slice(0, -1).every((_, offset) => /^\s+$/u.test(
+                    normalizedCaption.slice(
+                        captionTokens[index + offset].end,
+                        captionTokens[index + offset + 1].start
+                    )
+                ))
+            );
+            if (!selected) {
+                index += 1;
+                continue;
+            }
+            matches.push(selected.phrase);
+            index += selected.tokens.length;
+        }
+
+        // Never retain the preview caption or fragments derived from it in the
+        // result. Only configured phrases and aggregate counts are exposed.
+        dataset._sfadPreviewResult = {
+            matches,
+            protectedCount: matches.length,
+            message: matches.length
+                ? `${matches.length} protected phrase${matches.length === 1 ? '' : 's'} matched (longest match wins).`
+                : 'No protected phrases matched.',
+        };
     },
     dangerModeEnabled() {
         return !!this.dangerMode;

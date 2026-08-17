@@ -2000,6 +2000,23 @@ Upstream option mapping (LayerSync → SimpleTuner):
 - **Why**: Enables integration with platforms like TensorBoard, wandb, or comet_ml for monitoring. Use multiple values separated by a comma to report to multiple trackers;
 - **Choices**: wandb, tensorboard, comet_ml
 
+### Semantic frequency-aware caption dropout (sFAD)
+
+sFAD is globally off by default (`sfad_caption_dropout_enabled=false`) and can
+be enabled or overridden per image/video dataset. The canonical dataset fields
+are `sfad_protected_phrases`, `sfad_case_sensitive`, `sfad_p_min`,
+`sfad_p_max`, `sfad_alpha`, `sfad_center`, `sfad_warmup_steps`,
+`sfad_full_strength_steps`, `sfad_beta`, `sfad_statistics_scope`,
+`sfad_variant_count`, `sfad_seed`, `sfad_max_tokens`, and `sfad_max_pairs`.
+Variant count is bounded to 1–64 and includes the original caption. Statistics
+scope accepts only `dataset` or `caption`.
+
+Set ordinary `caption_dropout_probability` to zero. sFAD precomputes
+fingerprinted text-embedding variants and therefore trades cache preparation
+time and storage for a negligible training-step selection cost. See
+[the dataloader guide](DATALOADER.md#semantic-frequency-aware-caption-dropout-sfad)
+for determinism, streaming, privacy, cache invalidation, and phrase matching.
+
 ### W&B diagnostics and artifacts
 
 W&B scalar diagnostics use the optimizer step as their explicit global step and
