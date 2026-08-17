@@ -431,6 +431,47 @@ class TestSapiens2DenseFields(unittest.TestCase):
         self.assertEqual("/private/dense-cache", args.sapiens2_dense_target_cache_dir)
         self.assertEqual(8, args.sapiens2_dense_every_n_steps)
 
+    def test_all_options_translations_and_guides_cover_every_dense_field(self):
+        documentation = Path(__file__).resolve().parents[1] / "documentation"
+        suffixes = ("", ".es", ".hi", ".ja", ".pt-BR", ".zh")
+        fields = (
+            "sapiens2_model_size",
+            "sapiens2_dense_anchor_enabled",
+            "sapiens2_dense_anchor_tasks",
+            "sapiens2_dense_anchor_weight",
+            "sapiens2_dense_pose_weight",
+            "sapiens2_dense_seg_weight",
+            "sapiens2_dense_normal_weight",
+            "sapiens2_dense_pointmap_weight",
+            "sapiens2_dense_matting_weight",
+            "sapiens2_dense_start_step",
+            "sapiens2_dense_end_step",
+            "sapiens2_dense_every_n_steps",
+            "sapiens2_dense_target_cache_dir",
+            "sapiens2_dense_strict_targets",
+            "sapiens2_dense_predict_x0",
+            "sapiens2_dense_decode_mode",
+            "sapiens2_dense_keep_loaded",
+            "sapiens2_dense_pose_repo",
+            "sapiens2_dense_pose_revision",
+            "sapiens2_dense_seg_repo",
+            "sapiens2_dense_seg_revision",
+            "sapiens2_dense_normal_repo",
+            "sapiens2_dense_normal_revision",
+            "sapiens2_dense_pointmap_repo",
+            "sapiens2_dense_pointmap_revision",
+            "sapiens2_dense_matting_repo",
+            "sapiens2_dense_matting_revision",
+        )
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                options = (documentation / f"OPTIONS{suffix}.md").read_text(encoding="utf-8")
+                guide = (documentation / "experimental" / f"SAPIENS2_ANCHORS{suffix}.md").read_text(encoding="utf-8")
+                for field in fields:
+                    self.assertIn(f"### `--{field}`", options)
+                self.assertIn("Sapiens2", guide)
+                self.assertIn("1B", guide)
+
 
 if __name__ == "__main__":
     unittest.main()

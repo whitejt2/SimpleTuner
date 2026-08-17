@@ -1446,6 +1446,118 @@ the auxiliary backward pass completes.
 
 Maximum sorted references per shared directory or backend. Default: `64`; must be positive.
 
+## Sapiens2 1B dense anchors
+
+See [Sapiens2 1B Anchors](experimental/SAPIENS2_ANCHORS.md) for scheduling, cache, memory, metrics, and recovery details.
+
+### `--sapiens2_model_size`
+
+Shared Sapiens2 asset size. Default and only maintained value: `1b`.
+
+### `--sapiens2_dense_anchor_enabled`
+
+Enable rotating decoded-x0 dense supervision. Default: `false`.
+
+### `--sapiens2_dense_anchor_tasks`
+
+Ordered tasks. Default: `pose,seg,normal,pointmap,matting`.
+
+### `--sapiens2_dense_anchor_weight`
+
+Shared dense loss multiplier. Default: `0.02`.
+
+### `--sapiens2_dense_pose_weight`
+
+Pose task multiplier. Default: `0.5`.
+
+### `--sapiens2_dense_seg_weight`
+
+Segmentation task multiplier. Default: `1.0`.
+
+### `--sapiens2_dense_normal_weight`
+
+Surface-normal task multiplier. Default: `1.0`.
+
+### `--sapiens2_dense_pointmap_weight`
+
+Pointmap task multiplier. Default: `0.25`.
+
+### `--sapiens2_dense_matting_weight`
+
+Matting task multiplier. Default: `0.25`.
+
+### `--sapiens2_dense_start_step`
+
+First eligible optimizer step. Default: `0`.
+
+### `--sapiens2_dense_end_step`
+
+Last eligible optimizer step; `0` means no limit.
+
+### `--sapiens2_dense_every_n_steps`
+
+Run one rotating task every N completed optimizer steps. Default: `8`.
+
+### `--sapiens2_dense_target_cache_dir`
+
+Optional private root for atomic dense targets. Default: `~/.cache/simpletuner/sapiens2_dense`.
+
+### `--sapiens2_dense_strict_targets`
+
+Require every selected sample/task target before training. Maintained value: `true`.
+
+### `--sapiens2_dense_predict_x0`
+
+Supervise differentiably decoded predicted x0. Maintained value: `true`.
+
+### `--sapiens2_dense_decode_mode`
+
+`tae` (default) or `vae`; TAE is the maintained 16 GB option.
+
+### `--sapiens2_dense_keep_loaded`
+
+Keep the current dense teacher resident after its event. Default: `false`.
+
+### `--sapiens2_dense_pose_repo`
+
+Default and only supported repository: `facebook/sapiens2-pose-1b`.
+
+### `--sapiens2_dense_pose_revision`
+
+Pinned 40-character commit SHA for the pose teacher.
+
+### `--sapiens2_dense_seg_repo`
+
+Default and only supported repository: `facebook/sapiens2-seg-1b`.
+
+### `--sapiens2_dense_seg_revision`
+
+Pinned 40-character commit SHA for the segmentation teacher.
+
+### `--sapiens2_dense_normal_repo`
+
+Default and only supported repository: `facebook/sapiens2-normal-1b`.
+
+### `--sapiens2_dense_normal_revision`
+
+Pinned 40-character commit SHA for the normal teacher.
+
+### `--sapiens2_dense_pointmap_repo`
+
+Default and only supported repository: `facebook/sapiens2-pointmap-1b`.
+
+### `--sapiens2_dense_pointmap_revision`
+
+Pinned 40-character commit SHA for the pointmap teacher.
+
+### `--sapiens2_dense_matting_repo`
+
+Default and only supported repository: `facebook/sapiens2-matting-1b`.
+
+### `--sapiens2_dense_matting_revision`
+
+Pinned 40-character commit SHA for the matting teacher.
+
 ---
 
 ## 🎯 CREPA (Cross-frame Representation Alignment)

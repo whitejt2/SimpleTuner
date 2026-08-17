@@ -1435,6 +1435,41 @@ ImageNet均值/标准差。优化循环前的预检会在参考缺失、映射�
 ### `--sapiens2_identity_max_reference_images`
 
 每个身份的排序参考上限；默认 `64`。
+每个身份的排序参考上限；默认 `64`。
+
+## Sapiens2 1B dense anchors
+
+See the localized [Sapiens2 anchor guide](experimental/SAPIENS2_ANCHORS.zh.md) for behavior, defaults, caches, memory, and recovery. The canonical option anchors are:
+
+### `--sapiens2_model_size`
+### `--sapiens2_dense_anchor_enabled`
+### `--sapiens2_dense_anchor_tasks`
+### `--sapiens2_dense_anchor_weight`
+### `--sapiens2_dense_pose_weight`
+### `--sapiens2_dense_seg_weight`
+### `--sapiens2_dense_normal_weight`
+### `--sapiens2_dense_pointmap_weight`
+### `--sapiens2_dense_matting_weight`
+### `--sapiens2_dense_start_step`
+### `--sapiens2_dense_end_step`
+### `--sapiens2_dense_every_n_steps`
+### `--sapiens2_dense_target_cache_dir`
+### `--sapiens2_dense_strict_targets`
+### `--sapiens2_dense_predict_x0`
+### `--sapiens2_dense_decode_mode`
+### `--sapiens2_dense_keep_loaded`
+### `--sapiens2_dense_pose_repo`
+### `--sapiens2_dense_pose_revision`
+### `--sapiens2_dense_seg_repo`
+### `--sapiens2_dense_seg_revision`
+### `--sapiens2_dense_normal_repo`
+### `--sapiens2_dense_normal_revision`
+### `--sapiens2_dense_pointmap_repo`
+### `--sapiens2_dense_pointmap_revision`
+### `--sapiens2_dense_matting_repo`
+### `--sapiens2_dense_matting_revision`
+
+Defaults are the exact five official 1B repositories, all five tasks, cadence `8`, decoded x0 with TAE, strict preflight, and teacher unload on a 16 GB GPU.
 
 ---
 

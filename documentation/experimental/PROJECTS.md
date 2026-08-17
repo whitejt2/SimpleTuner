@@ -60,7 +60,8 @@ optimizer-step cadence with differentiable TAE or VAE decoding.
 
 Five rotating Sapiens2 1B teachers cover pose, segmentation, normal, pointmap,
 and matting. Dense target generation is an explicit preflight/cache operation,
-not hidden work in the first optimizer step.
+not hidden work in the first optimizer step. See [Sapiens2 1B Anchors](SAPIENS2_ANCHORS.md)
+for exact assets, scheduling, memory lifecycle, cache recovery, and metrics.
 
 ### Bounded Hugging Face Streaming
 
