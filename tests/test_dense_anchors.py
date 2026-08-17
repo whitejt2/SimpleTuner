@@ -561,6 +561,15 @@ class DenseTeacherManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned contract"):
             Sapiens2DensePreprocessSpec.from_processor(DenseTask.POSE, invalid)
 
+    def test_processor_contract_accepts_transformers_size_dict_attributes(self):
+        processor = self._processor("normal")
+        processor.size = SimpleNamespace(height=1024, width=768)
+
+        spec = Sapiens2DensePreprocessSpec.from_processor(DenseTask.NORMAL, processor)
+
+        self.assertEqual((1024, 768), spec.size)
+        self.assertTrue(spec.do_pad)
+
     def test_manager_requires_unload_before_switching_tasks(self):
         loaded = []
         cleared = []

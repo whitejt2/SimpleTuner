@@ -388,6 +388,8 @@ class Sapiens2DensePreprocessSpec:
         size = getattr(processor, "size", None)
         if isinstance(size, Mapping):
             resolved_size = (size.get("height"), size.get("width"))
+        elif size is not None:
+            resolved_size = (getattr(size, "height", None), getattr(size, "width", None))
         else:
             resolved_size = None
         matches = (
