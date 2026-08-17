@@ -1,0 +1,89 @@
+"""Contract tests for the fork-owned experimental feature registry."""
+
+import dataclasses
+import unittest
+
+from simpletuner.simpletuner_sdk.server.services.experimental_registry import (
+    ExperimentalFeature,
+    ExperimentalRegistry,
+    FeatureReadiness,
+    UpstreamLifecycle,
+)
+from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
+
+
+class ExperimentalRegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.field_registry = FieldRegistry()
+        self.registry = ExperimentalRegistry(field_registry=self.field_registry)
+
+    def test_default_features_have_unique_slugs_and_stable_order(self):
+        features = self.registry.list_features()
+
+        self.assertEqual(
+            [feature.slug for feature in features],
+            [
+                "cradio-repa",
+                "sapiens2-identity",
+                "sapiens2-dense-anchors",
+                "hf-streaming-manifest",
+                "wandb-diagnostics",
+                "sfad-caption-dropout",
+                "lora-weight-noise",
+            ],
+        )
+        self.assertEqual(len(features), len({feature.slug for feature in features}))
+
+    def test_duplicate_slugs_are_rejected(self):
+        feature = self.registry.get("cradio-repa")
+
+        with self.assertRaisesRegex(ValueError, "duplicate experimental feature slug"):
+            ExperimentalRegistry(features=[feature, feature], field_registry=self.field_registry)
+
+    def test_lifecycle_and_readiness_values_are_stable_public_contracts(self):
+        self.assertEqual(
+            [item.value for item in UpstreamLifecycle],
+            ["missing", "partial", "equivalent", "deprecated", "retired"],
+        )
+        self.assertEqual(
+            [item.value for item in FeatureReadiness],
+            ["ready", "disabled", "needs_configuration", "blocked", "unavailable"],
+        )
+        self.assertTrue(all(isinstance(feature.lifecycle, UpstreamLifecycle) for feature in self.registry.list_features()))
+
+    def test_every_declared_field_resolves_through_canonical_field_registry(self):
+        declared_fields = []
+        for feature in self.registry.list_features():
+            for field_name in feature.field_names:
+                declared_fields.append(field_name)
+                with self.subTest(feature=feature.slug, field=field_name):
+                    self.assertIsNotNone(self.field_registry.get_field(field_name))
+
+        self.assertIn("crepa_enabled", declared_fields)
+        self.assertIn("report_to", declared_fields)
+
+    def test_entries_expose_capabilities_documentation_issues_and_edit_targets(self):
+        for feature in self.registry.list_features():
+            with self.subTest(feature=feature.slug):
+                self.assertTrue(feature.required_capabilities)
+                self.assertTrue(
+                    feature.documentation_url.startswith(
+                        "https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#"
+                    )
+                )
+                self.assertRegex(feature.issue_url, r"^https://github\.com/whitejt2/SimpleTuner/issues/\d+$")
+                self.assertIn(feature.canonical_tab, {"training", "datasets", "publishing"})
+                self.assertTrue(feature.canonical_anchor.startswith("#"))
+
+    def test_registry_metadata_contains_no_embedded_configuration_values(self):
+        forbidden_names = {"config", "configuration", "default", "default_value", "value", "values"}
+
+        self.assertTrue(dataclasses.is_dataclass(ExperimentalFeature))
+        self.assertFalse(forbidden_names.intersection(field.name for field in dataclasses.fields(ExperimentalFeature)))
+        for feature in self.registry.list_features():
+            payload = dataclasses.asdict(feature)
+            self.assertFalse(forbidden_names.intersection(payload))
+
+
+if __name__ == "__main__":
+    unittest.main()

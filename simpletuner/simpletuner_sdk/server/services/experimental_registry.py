@@ -1,0 +1,225 @@
+"""Metadata registry for features maintained by the SimpleTuner fork.
+
+The registry deliberately stores no configuration values.  It points at the
+canonical field registry and records only ownership, navigation, capability,
+and lifecycle metadata used by the Projects catalog.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Iterable, Optional, Protocol, Tuple
+
+from .field_registry_wrapper import lazy_field_registry
+
+
+class UpstreamLifecycle(str, Enum):
+    """Relationship between a fork feature and current upstream behavior."""
+
+    MISSING = "missing"
+    PARTIAL = "partial"
+    EQUIVALENT = "equivalent"
+    DEPRECATED = "deprecated"
+    RETIRED = "retired"
+
+
+class FeatureReadiness(str, Enum):
+    """Configuration-aware state rendered by the Projects catalog."""
+
+    READY = "ready"
+    DISABLED = "disabled"
+    NEEDS_CONFIGURATION = "needs_configuration"
+    BLOCKED = "blocked"
+    UNAVAILABLE = "unavailable"
+
+
+class CanonicalFieldRegistry(Protocol):
+    """Small field-registry surface needed for metadata validation."""
+
+    def get_field(self, field_name: str): ...
+
+
+@dataclass(frozen=True)
+class ExperimentalFeature:
+    """Static, public-safe metadata for one fork-owned feature."""
+
+    slug: str
+    title: str
+    summary: str
+    order: int
+    lifecycle: UpstreamLifecycle
+    field_names: Tuple[str, ...]
+    canonical_tab: str
+    canonical_anchor: str
+    required_capabilities: Tuple[str, ...]
+    required_dependencies: Tuple[str, ...]
+    supported_model_families: Tuple[str, ...]
+    documentation_url: str
+    issue_url: str
+    enable_field: Optional[str] = None
+
+
+DEFAULT_EXPERIMENTAL_FEATURES: Tuple[ExperimentalFeature, ...] = (
+    ExperimentalFeature(
+        slug="cradio-repa",
+        title="C-RADIO REPA",
+        summary="C-RADIOv4-H representation alignment for Krea 2 training.",
+        order=10,
+        lifecycle=UpstreamLifecycle.PARTIAL,
+        field_names=(
+            "crepa_enabled",
+            "crepa_encoder",
+            "crepa_block_index",
+            "crepa_lambda",
+            "crepa_feature_source",
+            "crepa_spatial_align",
+        ),
+        canonical_tab="training",
+        canonical_anchor="#crepa_enabled",
+        required_capabilities=("cuda", "krea2", "transformer-hidden-states"),
+        required_dependencies=("transformers",),
+        supported_model_families=("krea2",),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#c-radio-repa",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/6",
+        enable_field="crepa_enabled",
+    ),
+    ExperimentalFeature(
+        slug="sapiens2-identity",
+        title="Sapiens2 Identity Anchor",
+        summary="Identity preservation using the frozen Sapiens2 1B encoder.",
+        order=20,
+        lifecycle=UpstreamLifecycle.MISSING,
+        field_names=(),
+        canonical_tab="training",
+        canonical_anchor="#sapiens2_identity_anchor_enabled",
+        required_capabilities=("cuda", "krea2", "vision-decode"),
+        required_dependencies=("huggingface-hub",),
+        supported_model_families=("krea2",),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#sapiens2-identity-anchor",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/5",
+    ),
+    ExperimentalFeature(
+        slug="sapiens2-dense-anchors",
+        title="Sapiens2 Dense Anchors",
+        summary="Rotating pose, segmentation, normal, pointmap, and matting anchors.",
+        order=30,
+        lifecycle=UpstreamLifecycle.MISSING,
+        field_names=(),
+        canonical_tab="training",
+        canonical_anchor="#sapiens2_dense_anchor_enabled",
+        required_capabilities=("cuda", "krea2", "vision-decode"),
+        required_dependencies=("huggingface-hub",),
+        supported_model_families=("krea2",),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#sapiens2-dense-anchors",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/7",
+    ),
+    ExperimentalFeature(
+        slug="hf-streaming-manifest",
+        title="Bounded Hugging Face Streaming",
+        summary="Deterministic bounded manifests for streamed Hugging Face datasets.",
+        order=40,
+        lifecycle=UpstreamLifecycle.PARTIAL,
+        field_names=("data_backend_config",),
+        canonical_tab="datasets",
+        canonical_anchor="#data_backend_config",
+        required_capabilities=("datasets", "streaming", "manifest-cache"),
+        required_dependencies=("datasets",),
+        supported_model_families=(),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#bounded-hugging-face-streaming",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/1",
+    ),
+    ExperimentalFeature(
+        slug="wandb-diagnostics",
+        title="W&B Diagnostics and Artifacts",
+        summary="Structured diagnostics, bounded artifacts, and useful live run logs.",
+        order=50,
+        lifecycle=UpstreamLifecycle.PARTIAL,
+        field_names=("report_to", "tracker_project_name", "tracker_run_name"),
+        canonical_tab="publishing",
+        canonical_anchor="#report_to",
+        required_capabilities=("tracker", "artifacts", "diagnostics"),
+        required_dependencies=("wandb",),
+        supported_model_families=(),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#wandb-diagnostics-and-artifacts",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/2",
+    ),
+    ExperimentalFeature(
+        slug="sfad-caption-dropout",
+        title="sFAD Caption Dropout",
+        summary="Deterministic semantic-frequency-aware caption dropout with protected triggers.",
+        order=60,
+        lifecycle=UpstreamLifecycle.MISSING,
+        field_names=(),
+        canonical_tab="datasets",
+        canonical_anchor="#sfad_enabled",
+        required_capabilities=("captions", "tokenizer", "embedding-cache"),
+        required_dependencies=(),
+        supported_model_families=(),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#sfad-caption-dropout",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/4",
+    ),
+    ExperimentalFeature(
+        slug="lora-weight-noise",
+        title="LoRA Weight Noise",
+        summary="Deterministic post-step noise applied only to trainable adapter weights.",
+        order=70,
+        lifecycle=UpstreamLifecycle.MISSING,
+        field_names=(),
+        canonical_tab="training",
+        canonical_anchor="#lora_weight_noise_enabled",
+        required_capabilities=("peft", "optimizer-step-hook", "deterministic-resume"),
+        required_dependencies=("peft",),
+        supported_model_families=(),
+        documentation_url="https://github.com/whitejt2/SimpleTuner/blob/main/documentation/experimental/PROJECTS.md#lora-weight-noise",
+        issue_url="https://github.com/whitejt2/SimpleTuner/issues/8",
+    ),
+)
+
+
+class ExperimentalRegistry:
+    """Validated, deterministically ordered experimental feature metadata."""
+
+    def __init__(
+        self,
+        features: Optional[Iterable[ExperimentalFeature]] = None,
+        field_registry: Optional[CanonicalFieldRegistry] = None,
+    ) -> None:
+        self._field_registry = field_registry or lazy_field_registry
+        candidates = tuple(features if features is not None else DEFAULT_EXPERIMENTAL_FEATURES)
+        self._features = tuple(sorted(candidates, key=lambda feature: (feature.order, feature.slug)))
+        self._validate()
+        self._by_slug = {feature.slug: feature for feature in self._features}
+
+    def _validate(self) -> None:
+        seen = set()
+        for feature in self._features:
+            if feature.slug in seen:
+                raise ValueError(f"duplicate experimental feature slug: {feature.slug}")
+            seen.add(feature.slug)
+            if not isinstance(feature.lifecycle, UpstreamLifecycle):
+                raise ValueError(f"invalid upstream lifecycle for {feature.slug}")
+            for field_name in feature.field_names:
+                if self._field_registry.get_field(field_name) is None:
+                    raise ValueError(f"unknown canonical field '{field_name}' for {feature.slug}")
+
+    def list_features(self) -> Tuple[ExperimentalFeature, ...]:
+        return self._features
+
+    def get(self, slug: str) -> ExperimentalFeature:
+        try:
+            return self._by_slug[slug]
+        except KeyError as exc:
+            raise KeyError(f"unknown experimental feature: {slug}") from exc
+
+
+experimental_registry = ExperimentalRegistry()
+
+
+__all__ = [
+    "ExperimentalFeature",
+    "ExperimentalRegistry",
+    "FeatureReadiness",
+    "UpstreamLifecycle",
+    "experimental_registry",
+]
