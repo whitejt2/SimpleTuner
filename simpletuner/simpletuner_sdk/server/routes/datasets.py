@@ -27,6 +27,7 @@ from simpletuner.simpletuner_sdk.server.services.dataset_connection_service impo
     DatasetConnectionService,
 )
 from simpletuner.simpletuner_sdk.server.services.dataset_plan import DatasetPlanStore, ValidationMessage, compute_validations
+from simpletuner.simpletuner_sdk.server.services.dataset_service import project_huggingface_streaming_manifest
 from simpletuner.simpletuner_sdk.server.services.dataset_upload_service import (
     DatasetUploadService,
     FolderCreateResult,
@@ -44,6 +45,44 @@ class DatasetConnectionRequest(BaseModel):
 
 
 _connection_service = DatasetConnectionService()
+
+
+def _streaming_manifest_validations(datasets: List[Dict[str, Any]]) -> List[ValidationMessage]:
+    messages = []
+    for dataset in datasets:
+        projection = project_huggingface_streaming_manifest(dataset)
+        if not projection.get("enabled"):
+            continue
+        dataset_id = str(dataset.get("id") or "dataset")
+        manifest_status = projection.get("status")
+        if manifest_status == "configuration_required":
+            messages.append(
+                ValidationMessage(
+                    field=f"{dataset_id}.streaming_manifest_sample_limit",
+                    message=projection["message"],
+                    level="error",
+                    suggestion="Set a positive sample/time bound, or select reuse with an explicit manifest path.",
+                )
+            )
+        elif manifest_status in {"preflight_required", "stale"}:
+            messages.append(
+                ValidationMessage(
+                    field=f"{dataset_id}.streaming_manifest_path",
+                    message=projection["message"],
+                    level="warning",
+                    suggestion="Run the dataset scan/preflight before training.",
+                )
+            )
+        elif manifest_status == "error":
+            messages.append(
+                ValidationMessage(
+                    field=f"{dataset_id}.streaming_manifest_path",
+                    message=projection["message"],
+                    level="error",
+                    suggestion="Remove or rebuild the corrupt manifest.",
+                )
+            )
+    return messages
 
 
 class DatasetPlanEntry(BaseModel):
@@ -228,6 +267,7 @@ async def get_dataset_plan(_user: User = Depends(get_current_user)) -> DatasetPl
         model_flavour=model_flavour,
         distillation_method=distillation_method,
     )
+    validations.extend(_streaming_manifest_validations(datasets))
     return DatasetPlanResponse(
         datasets=datasets,
         validations=validations,
@@ -279,6 +319,7 @@ def _persist_plan(payload: DatasetPlanPayload) -> DatasetPlanResponse:
         model_flavour=model_flavour,
         distillation_method=distillation_method,
     )
+    validations.extend(_streaming_manifest_validations(datasets))
     errors = [message for message in validations if message.level == "error"]
     if errors:
         raise HTTPException(
@@ -871,6 +912,7 @@ async def create_dataset(dataset: Dict[str, Any], _user: User = Depends(get_curr
         model_family=model_family,
         model_flavour=model_flavour,
     )
+    validations.extend(_streaming_manifest_validations(datasets))
     errors = [v for v in validations if v.level == "error"]
 
     if errors:
@@ -933,6 +975,7 @@ async def update_dataset(
         model_family=model_family,
         model_flavour=model_flavour,
     )
+    validations.extend(_streaming_manifest_validations(datasets))
     errors = [v for v in validations if v.level == "error"]
 
     if errors:

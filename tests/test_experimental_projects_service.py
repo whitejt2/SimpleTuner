@@ -180,6 +180,34 @@ class ExperimentalProjectsServiceTests(unittest.TestCase):
         self.assertEqual("download required", project.task_statuses[1].download_state)
         self.assertEqual("preflight required", project.task_statuses[1].target_state)
 
+    def test_huggingface_streaming_readiness_comes_from_dataset_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "datasets.json"
+            plan.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "streaming-images",
+                            "type": "huggingface",
+                            "dataset_type": "image",
+                            "dataset_name": "example/images",
+                            "streaming": True,
+                            "streaming_manifest_sample_limit": 10,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            project = self.make_service().get_feature(
+                "hf-streaming-manifest", {"data_backend_config": str(plan)}
+            )
+
+        self.assertTrue(project.enabled)
+        self.assertEqual(FeatureReadiness.NEEDS_CONFIGURATION, project.readiness)
+        self.assertIn("manifest_preflight_required", {check.code for check in project.checks})
+        self.assertEqual(project.configure_url, "/web/trainer?field=streaming#datasets")
+
 
 if __name__ == "__main__":
     unittest.main()

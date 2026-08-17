@@ -70,6 +70,8 @@ def _installed_dependency(name: str) -> bool:
 
 
 def _runtime_capability(name: str) -> bool:
+    if name == "datasets":
+        return _installed_dependency("datasets")
     if name == "cuda":
         try:
             import torch
@@ -77,7 +79,83 @@ def _runtime_capability(name: str) -> bool:
             return bool(torch.cuda.is_available())
         except ImportError:
             return False
-    return name in {"krea2", "transformer-hidden-states", "vision-decode"}
+    return name in {
+        "krea2",
+        "transformer-hidden-states",
+        "vision-decode",
+        "streaming",
+        "manifest-cache",
+        "diagnostics",
+        "artifacts",
+        "tracker",
+        "captions",
+        "tokenizer",
+        "embedding-cache",
+        "peft",
+        "optimizer-step-hook",
+        "deterministic-resume",
+    }
+
+
+def huggingface_streaming_preflight(
+    _feature: ExperimentalFeature,
+    config: Dict[str, Any],
+) -> Tuple[PreflightCheck, ...]:
+    """Read bounded-streaming readiness from the canonical dataset plan."""
+
+    from .dataset_service import inspect_huggingface_streaming_project
+
+    state = inspect_huggingface_streaming_project(config)
+    if state["plan_status"] == "not_configured" or (
+        state["plan_status"] == "ready" and not state["datasets"]
+    ):
+        return ()
+    if state["plan_status"] in {"missing", "invalid"}:
+        return (
+            PreflightCheck(
+                code="dataset_plan_unavailable",
+                message="The configured dataset plan is missing or invalid.",
+                readiness=FeatureReadiness.BLOCKED,
+            ),
+        )
+
+    checks = []
+    for dataset in state["datasets"]:
+        status = dataset.get("status")
+        dataset_id = dataset.get("id", "dataset")
+        if status == "configuration_required":
+            checks.append(
+                PreflightCheck(
+                    code="streaming_configuration_required",
+                    message=f"Dataset '{dataset_id}' requires a finite bound or reusable manifest.",
+                    readiness=FeatureReadiness.NEEDS_CONFIGURATION,
+                )
+            )
+        elif status == "preflight_required":
+            checks.append(
+                PreflightCheck(
+                    code="manifest_preflight_required",
+                    message=f"Dataset '{dataset_id}' is configured; run its scan/preflight to build the manifest.",
+                    readiness=FeatureReadiness.NEEDS_CONFIGURATION,
+                )
+            )
+        elif status == "stale":
+            checks.append(
+                PreflightCheck(
+                    code="manifest_stale",
+                    message=f"Dataset '{dataset_id}' has a stale manifest that must be rebuilt.",
+                    readiness=FeatureReadiness.NEEDS_CONFIGURATION,
+                )
+            )
+        elif status == "error":
+            checks.append(
+                PreflightCheck(
+                    code="manifest_invalid",
+                    message=f"Dataset '{dataset_id}' has an invalid manifest.",
+                    readiness=FeatureReadiness.BLOCKED,
+                )
+            )
+    return tuple(checks)
 
 
 def sapiens2_identity_preflight(
@@ -166,7 +244,10 @@ class ExperimentalProjectsService:
         self._field_registry = field_registry or lazy_field_registry
         self._dependency_probe = dependency_probe
         self._capability_probe = capability_probe or _runtime_capability
-        self._preflight_probes = {"sapiens2-identity": sapiens2_identity_preflight}
+        self._preflight_probes = {
+            "sapiens2-identity": sapiens2_identity_preflight,
+            "hf-streaming-manifest": huggingface_streaming_preflight,
+        }
         self._preflight_probes.update(dict(preflight_probes or {}))
 
     @staticmethod
@@ -176,6 +257,10 @@ class ExperimentalProjectsService:
         return config.get(f"--{field_name}")
 
     def _enabled(self, feature: ExperimentalFeature, config: Mapping[str, Any]) -> bool:
+        if feature.slug == "hf-streaming-manifest":
+            from .dataset_service import inspect_huggingface_streaming_project
+
+            return bool(inspect_huggingface_streaming_project(config)["enabled"])
         if feature.enable_field is None:
             return False
         return bool(self._config_value(config, feature.enable_field))

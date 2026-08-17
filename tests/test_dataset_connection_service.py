@@ -76,6 +76,29 @@ class DatasetConnectionServiceTestCase(unittest.TestCase):
         self.assertEqual(result["backend"], "huggingface")
         mock_test.assert_called_once()
 
+    @patch("simpletuner.simpletuner_sdk.server.services.dataset_connection_service.test_huggingface_dataset")
+    def test_huggingface_streaming_connection_returns_manifest_preflight(self, mock_test) -> None:
+        mock_test.return_value = {"available_splits": ["train"], "features": ["image"]}
+
+        result = self.service.test_connection(
+            {
+                "id": "streaming-images",
+                "type": "huggingface",
+                "dataset_name": "example/dataset",
+                "dataset_config_name": "large",
+                "split": "train",
+                "revision": "pinned",
+                "streaming": True,
+                "streaming_manifest_sample_limit": 25,
+            }
+        )
+
+        kwargs = mock_test.call_args.kwargs
+        self.assertEqual(kwargs["dataset_config"], "large")
+        self.assertEqual(kwargs["revision"], "pinned")
+        self.assertTrue(kwargs["streaming"])
+        self.assertEqual(result["details"]["streaming_manifest"]["status"], "preflight_required")
+
     @patch(
         "simpletuner.simpletuner_sdk.server.services.dataset_connection_service.test_s3_connection",
         side_effect=ValueError("boom"),

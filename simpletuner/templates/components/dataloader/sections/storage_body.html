@@ -204,7 +204,7 @@
                 <label class="form-label small">Config <a x-show="showDocLinks" href="{{ docs_url('DATALOADER.md#hugging-face-datasets-support') }}" target="_blank" class="text-muted" title="Documentation"><sup><i class="fas fa-external-link-alt fa-xs"></i></sup></a></label>
                 <input type="text"
                        class="form-control form-control-sm"
-                       x-model="editingDataset.dataset_config"
+                       x-model="editingDataset.dataset_config_name"
                        @input="touchConnectionField(editingDataset)"
                        placeholder="default">
             </div>
@@ -266,6 +266,58 @@
                        x-model="editingDataset.auth_token"
                        @input="touchConnectionField(editingDataset)"
                        placeholder="hf_...">
+            </div>
+        </div>
+        <div class="mt-3" x-show="editingDataset.streaming" x-cloak>
+            <h6 class="modal-section-title" id="streaming">Bounded Streaming Manifest</h6>
+            <div class="row g-2">
+                <div class="col-md-3">
+                    <label class="form-label small">Sample Limit</label>
+                    <input type="number" min="1" step="1" class="form-control form-control-sm"
+                           x-model.number.lazy="editingDataset.streaming_manifest_sample_limit"
+                           @input="touchConnectionField(editingDataset)" placeholder="10000">
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small">Time Limit (seconds)</label>
+                    <input type="number" min="0.1" step="0.1" class="form-control form-control-sm"
+                           x-model.number.lazy="editingDataset.streaming_manifest_time_limit_seconds"
+                           @input="touchConnectionField(editingDataset)" placeholder="Optional">
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small">Shuffle Seed</label>
+                    <input type="number" min="0" step="1" class="form-control form-control-sm"
+                           x-model.number.lazy="editingDataset.streaming_seed"
+                           @input="touchConnectionField(editingDataset)" placeholder="0">
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small">Refresh Policy</label>
+                    <select class="form-select form-select-sm"
+                            x-model="editingDataset.streaming_manifest_refresh"
+                            @change="touchConnectionField(editingDataset)">
+                        <option value="if-stale">Reuse if current</option>
+                        <option value="always">Always rebuild</option>
+                        <option value="reuse">Reuse only</option>
+                    </select>
+                </div>
+            </div>
+            <div class="row g-2 mt-2">
+                <div class="col-12">
+                    <label class="form-label small">Manifest Path</label>
+                    <input type="text" class="form-control form-control-sm"
+                           x-model="editingDataset.streaming_manifest_path"
+                           @input="touchConnectionField(editingDataset)"
+                           placeholder="Optional; defaults under the Hugging Face cache">
+                    <div class="form-text small">Set a sample or time bound. Reuse-only also requires an explicit path.</div>
+                </div>
+            </div>
+            <div class="alert alert-secondary py-2 mt-2 mb-0"
+                 x-show="editingDataset._connectionDetails && editingDataset._connectionDetails.streaming_manifest"
+                 x-cloak>
+                <strong data-streaming-manifest-status
+                        x-text="editingDataset._connectionDetails?.streaming_manifest?.status || ''"></strong>
+                <span x-text="editingDataset._connectionDetails?.streaming_manifest?.message || ''"></span>
+                <div class="small text-muted text-break"
+                     x-text="editingDataset._connectionDetails?.streaming_manifest?.path || ''"></div>
             </div>
         </div>
         <!-- Audio-specific HuggingFace options -->

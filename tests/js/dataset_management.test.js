@@ -7,6 +7,8 @@
 
 // Mock fetch
 global.fetch = jest.fn();
+const fs = require('fs');
+const path = require('path');
 
 // Counter for unique IDs
 let datasetIdCounter = 0;
@@ -132,6 +134,44 @@ const createDatasetManager = () => ({
 
     getDatasetsByType(type) {
         return this.datasets.filter((d) => d.type === type);
+    },
+
+    normalizeHuggingfaceDataset(dataset) {
+        const hf = dataset.huggingface || {};
+        return {
+            ...dataset,
+            dataset_config_name: dataset.dataset_config_name || dataset.dataset_config || hf.dataset_config_name || '',
+            streaming: hf.streaming !== undefined ? Boolean(hf.streaming) : Boolean(dataset.streaming),
+            streaming_seed: hf.streaming_seed ?? dataset.streaming_seed ?? 0,
+            streaming_manifest_path: hf.streaming_manifest_path || dataset.streaming_manifest_path || '',
+            streaming_manifest_sample_limit:
+                hf.streaming_manifest_sample_limit ?? dataset.streaming_manifest_sample_limit ?? null,
+            streaming_manifest_time_limit_seconds:
+                hf.streaming_manifest_time_limit_seconds ?? dataset.streaming_manifest_time_limit_seconds ?? null,
+            streaming_manifest_refresh:
+                hf.streaming_manifest_refresh || dataset.streaming_manifest_refresh || 'if-stale',
+        };
+    },
+
+    prepareHuggingfaceForSave(dataset) {
+        const normalized = this.normalizeHuggingfaceDataset(dataset);
+        const huggingface = {
+            streaming: normalized.streaming,
+            streaming_seed: normalized.streaming_seed,
+            streaming_manifest_refresh: normalized.streaming_manifest_refresh,
+        };
+        if (normalized.dataset_config_name) huggingface.dataset_config_name = normalized.dataset_config_name;
+        if (normalized.streaming_manifest_path) {
+            huggingface.streaming_manifest_path = normalized.streaming_manifest_path;
+        }
+        if (normalized.streaming_manifest_sample_limit) {
+            huggingface.streaming_manifest_sample_limit = normalized.streaming_manifest_sample_limit;
+        }
+        if (normalized.streaming_manifest_time_limit_seconds) {
+            huggingface.streaming_manifest_time_limit_seconds = normalized.streaming_manifest_time_limit_seconds;
+        }
+        const { auth_token, dataset_config, dataset_config_name, ...cleaned } = normalized;
+        return { ...cleaned, huggingface };
     },
 });
 
@@ -408,5 +448,49 @@ describe('Dataset Builder View Mode', () => {
 
         expect(manager.getDatasetCount()).toBe(3);
         expect(manager.getDatasetsByType('text_embeds').length).toBe(1);
+    });
+
+    describe('bounded Hugging Face streaming', () => {
+        test('save and reopen preserve config revision and manifest settings without token', () => {
+            const original = {
+                id: 'hf-stream',
+                type: 'huggingface',
+                dataset_type: 'image',
+                dataset_name: 'example/images',
+                dataset_config_name: 'large',
+                revision: 'pinned',
+                streaming: true,
+                streaming_seed: 17,
+                streaming_manifest_path: '/cache/manifest.json',
+                streaming_manifest_sample_limit: 25,
+                streaming_manifest_time_limit_seconds: 60,
+                streaming_manifest_refresh: 'if-stale',
+                auth_token: 'hf_must_not_persist',
+            };
+
+            const saved = manager.prepareHuggingfaceForSave(original);
+            const reopened = manager.normalizeHuggingfaceDataset(saved);
+
+            expect(saved.huggingface.dataset_config_name).toBe('large');
+            expect(saved.huggingface.streaming_manifest_sample_limit).toBe(25);
+            expect(saved).not.toHaveProperty('auth_token');
+            expect(reopened.streaming).toBe(true);
+            expect(reopened.revision).toBe('pinned');
+            expect(reopened.streaming_manifest_path).toBe('/cache/manifest.json');
+        });
+
+        test('trainer source does not forcibly disable streaming and exposes canonical controls', () => {
+            const root = path.resolve(__dirname, '..', '..');
+            const trainer = fs.readFileSync(path.join(root, 'simpletuner/templates/trainer_htmx.html'), 'utf8');
+            const storage = fs.readFileSync(
+                path.join(root, 'simpletuner/templates/components/dataloader/sections/storage_body.html'),
+                'utf8'
+            );
+
+            expect(trainer).not.toContain('dataset.streaming = false;');
+            expect(trainer).toContain('huggingface.streaming_manifest_sample_limit');
+            expect(storage).toContain('editingDataset.streaming_manifest_refresh');
+            expect(storage).toContain('_connectionDetails.streaming_manifest');
+        });
     });
 });

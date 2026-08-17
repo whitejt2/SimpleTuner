@@ -2084,6 +2084,134 @@ class DatasetBuilderViewModeTestCase(_TrainerPageMixin, WebUITestCase):
 
         self.for_each_browser("test_text_embed_cache_options_mark_unsaved", scenario)
 
+    def test_huggingface_streaming_save_reopen_and_preflight_status(self) -> None:
+        """Bounded streaming settings survive persistence and expose asynchronous preflight state."""
+        self.seed_defaults()
+
+        def scenario(driver, _browser):
+            trainer_page = self._trainer_page(driver)
+            datasets_tab = DatasetsTab(driver, base_url=self.base_url)
+
+            trainer_page.navigate_to_trainer()
+            self.dismiss_onboarding(driver)
+            trainer_page.switch_to_datasets_tab()
+            trainer_page.wait_for_tab("datasets")
+            datasets_tab.add_dataset("image")
+
+            persisted = driver.execute_async_script(
+                """
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                    const root = document.querySelector('#datasets-tab-content');
+                    const comp = window.Alpine && window.Alpine.$data
+                        ? window.Alpine.$data(root)
+                        : window.datasetWizardComponentInstance;
+                    const trainer = window.Alpine.store('trainer');
+                    const dataset = comp.datasets[comp.datasets.length - 1];
+                    Object.assign(dataset, {
+                        id: 'hf-streaming-e2e',
+                        type: 'huggingface',
+                        dataset_type: 'image',
+                        dataset_name: 'example/images',
+                        dataset_config_name: 'large',
+                        split: 'train',
+                        revision: 'pinned-revision',
+                        image_column: 'image',
+                        caption_column: 'text',
+                        streaming: true,
+                        streaming_seed: 17,
+                        streaming_manifest_path: '/tmp/hf-streaming-e2e.json',
+                        streaming_manifest_sample_limit: 25,
+                        streaming_manifest_time_limit_seconds: 30,
+                        streaming_manifest_refresh: 'if-stale',
+                        auth_token: 'hf_transient_e2e_marker'
+                    });
+                    await comp.saveDatasets({ showToast: false, skipConfirmation: true });
+                    await comp.loadDatasets();
+                    const reopened = comp.datasets.find((item) => item.id === 'hf-streaming-e2e');
+                    const saved = trainer.prepareDatasetsForSave([reopened])[0];
+                    done({
+                        streaming: reopened.streaming,
+                        config: reopened.dataset_config_name,
+                        revision: reopened.revision,
+                        sampleLimit: reopened.streaming_manifest_sample_limit,
+                        timeLimit: reopened.streaming_manifest_time_limit_seconds,
+                        refresh: reopened.streaming_manifest_refresh,
+                        token: reopened.auth_token || '',
+                        saved: saved.huggingface
+                    });
+                })().catch((error) => done({ error: String(error && (error.stack || error)) }));
+                """
+            )
+            self.assertNotIn("error", persisted)
+            self.assertTrue(persisted["streaming"])
+            self.assertEqual(persisted["config"], "large")
+            self.assertEqual(persisted["revision"], "pinned-revision")
+            self.assertEqual(persisted["sampleLimit"], 25)
+            self.assertEqual(persisted["timeLimit"], 30)
+            self.assertEqual(persisted["refresh"], "if-stale")
+            self.assertEqual(persisted["token"], "")
+            self.assertEqual(persisted["saved"]["streaming_manifest_sample_limit"], 25)
+
+            preflight = driver.execute_async_script(
+                """
+                const done = arguments[arguments.length - 1];
+                const comp = window.dataloaderSectionComponentInstance;
+                const dataset = comp.datasets.find((item) => item.id === 'hf-streaming-e2e');
+                const originalFetch = window.fetch;
+                window.fetch = async (url, options) => {
+                    if (url === '/api/datasets/test-connection') {
+                        return {
+                            ok: true,
+                            json: async () => ({
+                                message: 'Dataset reachable; manifest preflight required.',
+                                details: {
+                                    streaming_manifest: {
+                                        status: 'preflight_required',
+                                        message: 'Run the dataset scan/preflight.',
+                                        path: '/tmp/hf-streaming-e2e.json'
+                                    }
+                                }
+                            })
+                        };
+                    }
+                    return originalFetch(url, options);
+                };
+                comp.testDatasetConnection(dataset).then(() => {
+                    window.fetch = originalFetch;
+                    done({
+                        status: dataset._connectionStatus,
+                        manifest: dataset._connectionDetails.streaming_manifest
+                    });
+                }).catch((error) => {
+                    window.fetch = originalFetch;
+                    done({ error: String(error) });
+                });
+                """
+            )
+            self.assertNotIn("error", preflight)
+            self.assertEqual(preflight["status"], "success")
+            self.assertEqual(preflight["manifest"]["status"], "preflight_required")
+
+            dataset_index = driver.execute_script(
+                "return window.Alpine.store('trainer').datasets.findIndex((item) => item.id === arguments[0]);",
+                "hf-streaming-e2e",
+            )
+            datasets_tab.open_dataset_modal_by_js(dataset_index)
+            datasets_tab.switch_modal_tab("storage")
+            displayed_status = datasets_tab.wait.until(
+                lambda d: d.execute_script(
+                    """
+                    const node = document.querySelector('.dataset-modal [data-streaming-manifest-status]');
+                    return node ? node.textContent.trim() : '';
+                    """
+                )
+                == "preflight_required"
+            )
+            self.assertTrue(displayed_status)
+
+        self.for_each_browser("test_huggingface_streaming_save_reopen_and_preflight_status", scenario)
+
     def test_dataset_search(self) -> None:
         """Test searching/filtering datasets."""
         self.seed_defaults()

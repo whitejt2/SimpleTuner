@@ -14,6 +14,8 @@ from simpletuner.helpers.data_backend.huggingface import test_huggingface_datase
 from simpletuner.simpletuner_sdk.server.services.webui_state import WebUIStateStore
 from simpletuner.simpletuner_sdk.server.utils.paths import resolve_config_path
 
+from .dataset_service import project_huggingface_streaming_manifest
+
 
 class DatasetConnectionError(Exception):
     """Raised when a dataset connection test fails."""
@@ -110,10 +112,22 @@ class DatasetConnectionService:
 
     def _test_huggingface(self, dataset: Dict[str, Any]) -> Dict[str, Any]:
         dataset_name = dataset.get("dataset_name")
-        dataset_config = dataset.get("dataset_config") or dataset.get("config")
+        hf_config = dataset.get("huggingface") if isinstance(dataset.get("huggingface"), dict) else {}
+        dataset_config = (
+            dataset.get("dataset_config_name")
+            or dataset.get("dataset_config")
+            or hf_config.get("dataset_config_name")
+            or hf_config.get("config_name")
+            or hf_config.get("subset")
+            or dataset.get("config")
+        )
         split = dataset.get("split")
         revision = dataset.get("revision")
-        streaming = bool(dataset.get("streaming"))
+        streaming_value = hf_config.get("streaming", dataset.get("streaming"))
+        if isinstance(streaming_value, str):
+            streaming = streaming_value.strip().lower() in {"true", "1", "yes", "on"}
+        else:
+            streaming = bool(streaming_value)
         auth_token = dataset.get("auth_token") or dataset.get("token")
 
         try:
@@ -136,6 +150,8 @@ class DatasetConnectionService:
         message = f"Hugging Face dataset '{dataset_name}' is reachable"
         if details.get("available_splits") and split and split not in details["available_splits"]:
             message = f"Dataset reachable, but split '{split}' not found"
+        if streaming:
+            details["streaming_manifest"] = project_huggingface_streaming_manifest(dataset)
 
         return {
             "status": "ok",

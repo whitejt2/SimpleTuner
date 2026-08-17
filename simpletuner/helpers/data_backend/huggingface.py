@@ -4,7 +4,7 @@ import os
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Mapping, Optional, Union
+from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional, Union
 
 import numpy as np
 import torch
@@ -98,6 +98,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self.streaming_manifest_refresh = streaming_manifest_refresh
         self.streaming_resolution_retries = 2
         self._streaming_manifest: Optional[StreamingManifest] = None
+        self.streaming_manifest_progress_callback: Optional[Callable[[dict[str, Any]], None]] = None
         self.filter_func = filter_func
         self.num_proc = num_proc
         self.composite_config = composite_config
@@ -454,6 +455,25 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             float(event.get("elapsed", 0.0)),
             float(event.get("rate", 0.0)),
         )
+        callback = self.streaming_manifest_progress_callback
+        if callable(callback):
+            public_event = {
+                key: event.get(key)
+                for key in (
+                    "event",
+                    "accepted",
+                    "consumed",
+                    "skipped",
+                    "elapsed",
+                    "rate",
+                    "sample_limit",
+                    "time_limit_seconds",
+                )
+            }
+            try:
+                callback(public_event)
+            except Exception:
+                logger.warning("Streaming manifest progress callback failed; bounded processing will continue.")
 
     def _ensure_streaming_manifest(self) -> StreamingManifest:
         if not self.streaming:

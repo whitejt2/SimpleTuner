@@ -336,9 +336,37 @@
                 }
             }
 
-            // Disable Hugging Face streaming option until backend support improves
-            if (dataset.streaming !== false) {
-                dataset.streaming = false;
+            if (dataset.type === 'huggingface') {
+                const huggingface = dataset.huggingface && typeof dataset.huggingface === 'object'
+                    ? dataset.huggingface
+                    : {};
+                dataset.dataset_config_name = dataset.dataset_config_name
+                    || dataset.dataset_config
+                    || huggingface.dataset_config_name
+                    || huggingface.config_name
+                    || huggingface.subset
+                    || '';
+                const streamingValue = huggingface.streaming !== undefined
+                    ? huggingface.streaming
+                    : dataset.streaming;
+                dataset.streaming = typeof streamingValue === 'string'
+                    ? ['true', '1', 'yes', 'on'].includes(streamingValue.trim().toLowerCase())
+                    : Boolean(streamingValue);
+                dataset.streaming_seed = Number.isInteger(huggingface.streaming_seed)
+                    ? huggingface.streaming_seed
+                    : (Number.isInteger(dataset.streaming_seed) ? dataset.streaming_seed : 0);
+                dataset.streaming_manifest_path = huggingface.streaming_manifest_path
+                    || dataset.streaming_manifest_path
+                    || '';
+                dataset.streaming_manifest_sample_limit = huggingface.streaming_manifest_sample_limit
+                    || dataset.streaming_manifest_sample_limit
+                    || null;
+                dataset.streaming_manifest_time_limit_seconds = huggingface.streaming_manifest_time_limit_seconds
+                    || dataset.streaming_manifest_time_limit_seconds
+                    || null;
+                dataset.streaming_manifest_refresh = huggingface.streaming_manifest_refresh
+                    || dataset.streaming_manifest_refresh
+                    || 'if-stale';
             }
         });
     }

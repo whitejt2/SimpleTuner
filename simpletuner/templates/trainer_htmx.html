@@ -1933,12 +1933,55 @@ function trainerComponent() {
             dataset.csv_cache_dir = this._coerceString(dataset.csv_cache_dir);
 
             dataset.dataset_name = this._coerceString(dataset.dataset_name);
-            dataset.dataset_config = this._coerceString(dataset.dataset_config);
+            const huggingfaceOptions = dataset.huggingface && typeof dataset.huggingface === 'object'
+                ? dataset.huggingface
+                : {};
+            dataset.dataset_config_name = this._coerceString(
+                dataset.dataset_config_name
+                || dataset.dataset_config
+                || huggingfaceOptions.dataset_config_name
+                || huggingfaceOptions.config_name
+                || huggingfaceOptions.subset
+            );
             dataset.split = this._coerceString(dataset.split);
             dataset.revision = this._coerceString(dataset.revision);
             dataset.image_column = this._coerceString(dataset.image_column);
-            dataset.caption_column = this._coerceString(dataset.caption_column);
-            dataset.streaming = false;
+            dataset.caption_column = this._coerceString(dataset.caption_column || huggingfaceOptions.caption_column);
+            const rawStreaming = huggingfaceOptions.streaming !== undefined
+                ? huggingfaceOptions.streaming
+                : dataset.streaming;
+            dataset.streaming = this.normalizeBoolean(rawStreaming);
+            const streamingSeed = this._coerceInt(
+                huggingfaceOptions.streaming_seed !== undefined
+                    ? huggingfaceOptions.streaming_seed
+                    : dataset.streaming_seed
+            );
+            dataset.streaming_seed = Number.isFinite(streamingSeed) && streamingSeed >= 0 ? streamingSeed : 0;
+            const streamingSampleLimit = this._coerceInt(
+                huggingfaceOptions.streaming_manifest_sample_limit !== undefined
+                    ? huggingfaceOptions.streaming_manifest_sample_limit
+                    : dataset.streaming_manifest_sample_limit
+            );
+            dataset.streaming_manifest_sample_limit = Number.isFinite(streamingSampleLimit) && streamingSampleLimit > 0
+                ? streamingSampleLimit
+                : null;
+            const streamingTimeLimit = this._coerceFloat(
+                huggingfaceOptions.streaming_manifest_time_limit_seconds !== undefined
+                    ? huggingfaceOptions.streaming_manifest_time_limit_seconds
+                    : dataset.streaming_manifest_time_limit_seconds
+            );
+            dataset.streaming_manifest_time_limit_seconds = Number.isFinite(streamingTimeLimit) && streamingTimeLimit > 0
+                ? streamingTimeLimit
+                : null;
+            dataset.streaming_manifest_path = this._coerceString(
+                huggingfaceOptions.streaming_manifest_path || dataset.streaming_manifest_path
+            );
+            const refreshPolicy = this._coerceString(
+                huggingfaceOptions.streaming_manifest_refresh || dataset.streaming_manifest_refresh
+            );
+            dataset.streaming_manifest_refresh = ['reuse', 'if-stale', 'always'].includes(refreshPolicy)
+                ? refreshPolicy
+                : 'if-stale';
             dataset.auth_token = this._coerceString(dataset.auth_token);
 
             if (dataset.dataset_type === 'text_embeds' || dataset.dataset_type === 'image_embeds') {
@@ -2897,28 +2940,77 @@ function trainerComponent() {
                         }
                     };
                     assignHf('dataset_name');
-                    assignHf('dataset_config');
                     assignHf('split');
                     assignHf('revision');
                     assignHf('image_column');
-                    assignHf('caption_column');
 
-                    delete cleaned.streaming;
-
-                    const authToken = this._coerceString(dataset.auth_token);
-                    if (authToken) {
-                        cleaned.auth_token = authToken;
-                    } else {
-                        delete cleaned.auth_token;
+                    const huggingface = {};
+                    const datasetConfigName = this._coerceString(dataset.dataset_config_name || dataset.dataset_config);
+                    if (datasetConfigName) {
+                        huggingface.dataset_config_name = datasetConfigName;
                     }
+                    const captionColumn = this._coerceString(dataset.caption_column);
+                    if (captionColumn) {
+                        huggingface.caption_column = captionColumn;
+                    }
+                    const streaming = this.normalizeBoolean(dataset.streaming);
+                    huggingface.streaming = streaming;
+                    if (streaming) {
+                        const seed = this._coerceInt(dataset.streaming_seed);
+                        const sampleLimit = this._coerceInt(dataset.streaming_manifest_sample_limit);
+                        const timeLimit = this._coerceFloat(dataset.streaming_manifest_time_limit_seconds);
+                        const manifestPath = this._coerceString(dataset.streaming_manifest_path);
+                        const requestedRefresh = this._coerceString(dataset.streaming_manifest_refresh) || 'if-stale';
+                        const refresh = ['reuse', 'if-stale', 'always'].includes(requestedRefresh)
+                            ? requestedRefresh
+                            : 'if-stale';
+                        huggingface.streaming_seed = Number.isFinite(seed) && seed >= 0 ? seed : 0;
+                        huggingface.streaming_manifest_refresh = refresh;
+                        if (Number.isFinite(sampleLimit) && sampleLimit > 0) {
+                            huggingface.streaming_manifest_sample_limit = sampleLimit;
+                        }
+                        if (Number.isFinite(timeLimit) && timeLimit > 0) {
+                            huggingface.streaming_manifest_time_limit_seconds = timeLimit;
+                        }
+                        if (manifestPath) {
+                            huggingface.streaming_manifest_path = manifestPath;
+                        }
+                        if (
+                            !huggingface.streaming_manifest_sample_limit
+                            && !huggingface.streaming_manifest_time_limit_seconds
+                            && !(refresh === 'reuse' && manifestPath)
+                        ) {
+                            validationErrors[`${datasetId}.streaming_manifest_sample_limit`] =
+                                'Streaming requires a sample/time bound or an explicit reuse-only manifest.';
+                        }
+                    }
+                    cleaned.huggingface = huggingface;
+                    delete cleaned.dataset_config;
+                    delete cleaned.dataset_config_name;
+                    delete cleaned.caption_column;
+                    delete cleaned.streaming;
+                    delete cleaned.streaming_seed;
+                    delete cleaned.streaming_manifest_path;
+                    delete cleaned.streaming_manifest_sample_limit;
+                    delete cleaned.streaming_manifest_time_limit_seconds;
+                    delete cleaned.streaming_manifest_refresh;
+                    // Connection tests may use this transient value; persisted auth comes from HF_TOKEN.
+                    delete cleaned.auth_token;
                 } else {
                     delete cleaned.dataset_name;
                     delete cleaned.dataset_config;
+                    delete cleaned.dataset_config_name;
                     delete cleaned.split;
                     delete cleaned.revision;
                     delete cleaned.image_column;
                     delete cleaned.caption_column;
                     delete cleaned.streaming;
+                    delete cleaned.streaming_seed;
+                    delete cleaned.streaming_manifest_path;
+                    delete cleaned.streaming_manifest_sample_limit;
+                    delete cleaned.streaming_manifest_time_limit_seconds;
+                    delete cleaned.streaming_manifest_refresh;
+                    delete cleaned.huggingface;
                     delete cleaned.auth_token;
                 }
 
@@ -3792,12 +3884,17 @@ function trainerComponent() {
                     shard_cache_gb: null,
                     parallel_downloads: null,
                     dataset_name: '',
-                    dataset_config: '',
+                    dataset_config_name: '',
                     split: '',
                     revision: '',
                     image_column: '',
                     caption_column: '',
                     streaming: false,
+                    streaming_seed: 0,
+                    streaming_manifest_path: '',
+                    streaming_manifest_sample_limit: null,
+                    streaming_manifest_time_limit_seconds: null,
+                    streaming_manifest_refresh: 'if-stale',
                     auth_token: '',
                     vae_cache_ondemand: false,
                     vae_cache_disable: false,

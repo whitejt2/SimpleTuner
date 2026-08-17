@@ -619,8 +619,12 @@ function dataloaderSectionComponent() {
             if (!Array.isArray(sanitized) || !sanitized[0]) {
                 throw new Error('Unable to prepare dataset payload.');
             }
+            const connectionDataset = { ...sanitized[0] };
+            if (dataset.type === 'huggingface' && typeof dataset.auth_token === 'string' && dataset.auth_token.trim()) {
+                connectionDataset.auth_token = dataset.auth_token.trim();
+            }
             const payload = {
-                dataset: sanitized[0],
+                dataset: connectionDataset,
                 configs_dir: trainer.defaults?.configs_dir || null,
             };
             const response = await fetch('/api/datasets/test-connection', {

@@ -122,6 +122,34 @@ class DatasetScanService:
         if self._broadcast_fn:
             self._broadcast_fn(data=data, event_type=event_type)
 
+    def _attach_streaming_manifest_progress(self, job: ScanJob, data_backend: Any) -> None:
+        """Forward bounded manifest heartbeats through the existing asynchronous scan channel."""
+
+        if not bool(getattr(data_backend, "streaming", True)):
+            return
+
+        def on_manifest_progress(event: Dict[str, Any]) -> None:
+            current = int(event.get("accepted") or 0)
+            total = int(event.get("sample_limit") or 0)
+            job.current = current
+            job.total = total
+            self._broadcast(
+                "dataset_scan",
+                {
+                    "job_id": job.job_id,
+                    "dataset_id": job.dataset_id,
+                    "status": "running",
+                    "phase": "streaming_manifest",
+                    "manifest_event": event.get("event"),
+                    "current": current,
+                    "total": total,
+                    "elapsed": float(event.get("elapsed") or 0.0),
+                    "rate": float(event.get("rate") or 0.0),
+                },
+            )
+
+        data_backend.streaming_manifest_progress_callback = on_manifest_progress
+
     @staticmethod
     def _get_resolved_webui_output_dir() -> Optional[str]:
         try:
@@ -564,6 +592,7 @@ class DatasetScanService:
             # Create data backend
             builder = create_backend_builder(config.backend_type, accelerator, scan_args)
             data_backend = builder.build(config)
+            self._attach_streaming_manifest_progress(job, data_backend)
 
             # Create metadata backend
             metadata_backend = builder.create_metadata_backend(config, data_backend, args_dict)

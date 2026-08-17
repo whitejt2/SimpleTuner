@@ -224,6 +224,33 @@ class HuggingfaceStreamingBackendTests(unittest.TestCase):
             self.assertEqual(restored.streaming_manifest_sample_limit, 3)
             self.assertEqual(restored.streaming_manifest_refresh, "always")
 
+    def test_manifest_heartbeat_forwards_public_progress_to_scan_callback(self):
+        backend = HuggingfaceDatasetsBackend(
+            accelerator=None,
+            id="streaming-images",
+            dataset_name="example/images",
+            streaming=True,
+            streaming_manifest_sample_limit=3,
+        )
+        events = []
+        backend.streaming_manifest_progress_callback = events.append
+
+        backend._streaming_manifest_heartbeat(
+            {
+                "event": "progress",
+                "accepted": 2,
+                "consumed": 3,
+                "skipped": 1,
+                "elapsed": 5.0,
+                "rate": 0.4,
+                "sample_limit": 3,
+                "time_limit_seconds": None,
+            }
+        )
+
+        self.assertEqual(events[0]["accepted"], 2)
+        self.assertNotIn("dataset_name", events[0])
+
 
 if __name__ == "__main__":
     unittest.main()

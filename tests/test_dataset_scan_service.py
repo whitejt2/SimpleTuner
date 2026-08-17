@@ -4,7 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from simpletuner.simpletuner_sdk.server.services.dataset_scan_service import DatasetScanService
+from simpletuner.simpletuner_sdk.server.services.dataset_scan_service import (
+    DatasetScanService,
+    ScanJob,
+    ScanStatus,
+)
 
 
 class TestClearConditioningCache(unittest.TestCase):
@@ -89,6 +93,32 @@ class TestDatasetScanServiceOutputDir(unittest.TestCase):
             resolved = DatasetScanService._resolve_scan_output_dir("/var/tmp/simpletuner-scan")
 
         self.assertEqual(resolved, "/var/tmp/simpletuner-scan")
+
+
+class TestStreamingManifestScanProgress(unittest.TestCase):
+    def test_attached_callback_broadcasts_manifest_phase_without_blocking_scan(self):
+        broadcasts = []
+        service = DatasetScanService(
+            broadcast_fn=lambda **payload: broadcasts.append(payload)
+        )
+        job = ScanJob(job_id="job-1", dataset_id="streaming-images", status=ScanStatus.RUNNING)
+        backend = type("Backend", (), {})()
+
+        service._attach_streaming_manifest_progress(job, backend)
+        backend.streaming_manifest_progress_callback(
+            {
+                "event": "progress",
+                "accepted": 5,
+                "sample_limit": 10,
+                "elapsed": 2.0,
+                "rate": 2.5,
+            }
+        )
+
+        self.assertEqual(job.current, 5)
+        self.assertEqual(job.total, 10)
+        self.assertEqual(broadcasts[0]["event_type"], "dataset_scan")
+        self.assertEqual(broadcasts[0]["data"]["phase"], "streaming_manifest")
 
 
 if __name__ == "__main__":
