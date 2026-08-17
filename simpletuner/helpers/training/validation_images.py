@@ -2,10 +2,10 @@ import logging
 import os
 
 import numpy as np
-import wandb
 from PIL import Image
 
 from simpletuner.helpers.training.state_tracker import StateTracker
+from simpletuner.helpers.training.wandb_diagnostics import WandbDiagnosticsSink
 
 logger = logging.getLogger(__name__)
 
@@ -73,61 +73,20 @@ def log_images_to_trackers(accelerator, validation_images, validation_resolution
                     step=StateTracker.get_global_step(),
                 )
         elif tracker.name == "wandb":
-            resolution_list = []
-            for res in validation_resolutions:
-                if isinstance(res, tuple):
-                    resolution_list.append(f"{res[0]}x{res[1]}")
-                else:
-                    resolution_list.append(str(res))
-
-            if config.tracker_image_layout == "table":
-                columns = [
-                    "Prompt",
-                    *resolution_list,
-                ]
-                table = wandb.Table(columns=columns)
-
-                # Process each prompt and its associated images
-                for prompt_shortname, image_list in validation_images.items():
-                    wandb_images = []
-                    logger.debug(f"Prompt {prompt_shortname} has {len(image_list)} images")
-                    for image in image_list:
-                        wandb_image = wandb.Image(image)
-                        wandb_images.append(wandb_image)
-
-                    while len(wandb_images) < len(resolution_list):
-                        # any missing images will crash it. use None so they are indexed.
-                        wandb_images.append(None)
-
-                    # Ensure we don't have more images than columns
-                    if len(wandb_images) > len(resolution_list):
-                        wandb_images = wandb_images[: len(resolution_list)]
-
-                    table.add_data(prompt_shortname, *wandb_images)
-
-                # Log the table to Weights & Biases
-                tracker.log(
-                    {"Validation Gallery": table},
-                    step=StateTracker.get_global_step(),
+            sink = getattr(accelerator, "_simpletuner_wandb_diagnostics_sink", None)
+            if sink is None:
+                sink = WandbDiagnosticsSink(
+                    accelerator,
+                    enabled=True,
+                    failure_policy=getattr(config, "wandb_failure_policy", "warn"),
                 )
-
-            elif config.tracker_image_layout == "gallery":
-                gallery_images = {}
-                for prompt_shortname, image_list in validation_images.items():
-                    for idx, image in enumerate(image_list):
-                        # if it's a list of images, make a grid
-                        if isinstance(image, list) and isinstance(image[0], Image.Image):
-                            image = image[0]
-
-                        res_label = resolution_list[idx] if idx < len(resolution_list) else "unknown"
-                        wandb_image = wandb.Image(
-                            image,
-                            caption=f"{prompt_shortname} - {res_label}",
-                        )
-                        gallery_images[f"{prompt_shortname} - {res_label}"] = wandb_image
-
-                # Log all images in one call to prevent the global step from ticking
-                tracker.log(gallery_images, step=StateTracker.get_global_step())
+                accelerator._simpletuner_wandb_diagnostics_sink = sink
+            sink.emit_validation(
+                validation_images,
+                validation_resolutions,
+                layout=config.tracker_image_layout,
+                step=StateTracker.get_global_step(),
+            )
 
 
 def log_images_to_webhook(validation_images, validation_shortname, validation_prompt, eval_scores):

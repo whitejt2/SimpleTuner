@@ -1,0 +1,348 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from PIL import Image
+
+from simpletuner.helpers.training.diagnostics import DiagnosticNamespace, DiagnosticsCollector
+from simpletuner.helpers.training.trainer import Trainer
+from simpletuner.helpers.training.validation_images import log_images_to_trackers
+from simpletuner.helpers.training.wandb_diagnostics import (
+    WandbDiagnosticsSink,
+    log_non_wandb_trackers,
+    snapshot_from_step_metrics,
+    wandb_requested,
+)
+
+
+class FakeTracker:
+    def __init__(self, name, run=None):
+        self.name = name
+        self.log = MagicMock()
+        self.tracker = run
+
+
+class FakeAccelerator:
+    def __init__(self, trackers, *, is_main_process=True):
+        self.trackers = list(trackers)
+        self.is_main_process = is_main_process
+
+    def get_tracker(self, name, *args, **kwargs):
+        return next(tracker for tracker in self.trackers if tracker.name == name)
+
+
+class FakeWandb:
+    def __init__(self):
+        self.images = []
+        self.tables = []
+
+    def Image(self, image, caption=None):
+        result = SimpleNamespace(kind="image", image=image, caption=caption)
+        self.images.append(result)
+        return result
+
+    def Table(self, columns, data=None):
+        table = SimpleNamespace(kind="table", columns=list(columns), data=list(data or []))
+        table.add_data = lambda *row: table.data.append(list(row))
+        self.tables.append(table)
+        return table
+
+
+def snapshot(step=4):
+    collector = DiagnosticsCollector(step=step)
+    collector.contribute(DiagnosticNamespace.TRAIN, {"loss": 0.25})
+    collector.contribute(DiagnosticNamespace.OPTIMIZER, {"learning_rate": 1e-4})
+    return collector.snapshot()
+
+
+class WandbDiagnosticsSinkTests(unittest.TestCase):
+    def test_wandb_request_detection_includes_all_platforms(self):
+        self.assertTrue(wandb_requested("wandb"))
+        self.assertTrue(wandb_requested("all"))
+        self.assertTrue(wandb_requested("tensorboard,wandb"))
+        self.assertFalse(wandb_requested("tensorboard"))
+
+    def test_rank_zero_emits_one_grouped_log_call_with_explicit_global_step(self):
+        wandb_tracker = FakeTracker("wandb")
+        sink = WandbDiagnosticsSink(FakeAccelerator([wandb_tracker]), enabled=True)
+
+        emitted = sink.emit(snapshot(step=12))
+
+        self.assertTrue(emitted)
+        wandb_tracker.log.assert_called_once_with(
+            {"optimizer/learning_rate": 1e-4, "train/loss": 0.25},
+            step=12,
+        )
+
+    def test_non_main_rank_never_owns_wandb_logging(self):
+        wandb_tracker = FakeTracker("wandb")
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([wandb_tracker], is_main_process=False),
+            enabled=True,
+        )
+
+        self.assertFalse(sink.emit(snapshot()))
+        wandb_tracker.log.assert_not_called()
+
+    def test_duplicate_optimizer_step_is_not_logged_twice(self):
+        wandb_tracker = FakeTracker("wandb")
+        sink = WandbDiagnosticsSink(FakeAccelerator([wandb_tracker]), enabled=True)
+
+        self.assertTrue(sink.emit(snapshot(step=7)))
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="WARNING"):
+            self.assertFalse(sink.emit(snapshot(step=7)))
+
+        wandb_tracker.log.assert_called_once()
+
+    def test_legacy_step_metrics_are_assigned_to_stable_namespaces(self):
+        result = snapshot_from_step_metrics(
+            9,
+            {
+                "train_loss": 0.5,
+                "optimization_loss": 0.25,
+                "learning_rate": 1e-4,
+                "epoch": 2,
+                "aux_loss/crepa_loss": 0.1,
+                "identity_loss": 0.2,
+                "dense_depth_loss": 0.3,
+                "loss/val/pooled": 0.4,
+                "samples_per_second": 2.0,
+                "vae_cache_hit_rate": 0.75,
+                "memory_allocated_bytes": 1024,
+                "compile_mode": "reduce-overhead",
+                "forward_seconds": 0.6,
+                "unclassified": 3,
+            },
+        )
+
+        self.assertEqual(result.metrics["train/loss"], 0.5)
+        self.assertEqual(result.metrics["train/optimization_loss"], 0.25)
+        self.assertEqual(result.metrics["optimizer/learning_rate"], 1e-4)
+        self.assertEqual(result.metrics["crepa/loss"], 0.1)
+        self.assertEqual(result.metrics["identity/loss"], 0.2)
+        self.assertEqual(result.metrics["dense/depth_loss"], 0.3)
+        self.assertEqual(result.metrics["validation/loss_pooled"], 0.4)
+        self.assertEqual(result.metrics["performance/samples_per_second"], 2.0)
+        self.assertEqual(result.metrics["cache/vae_hit_rate"], 0.75)
+        self.assertEqual(result.metrics["gpu/memory_allocated_bytes"], 1024)
+        self.assertEqual(result.metrics["runtime/compile_mode"], "reduce-overhead")
+        self.assertEqual(result.metrics["timing/forward_seconds"], 0.6)
+        self.assertEqual(result.metrics["auxiliary/unclassified"], 3)
+
+    def test_non_wandb_trackers_are_preserved_independently(self):
+        wandb_tracker = FakeTracker("wandb")
+        tensorboard = FakeTracker("tensorboard")
+        comet = FakeTracker("comet_ml")
+        accelerator = FakeAccelerator([wandb_tracker, tensorboard, comet])
+
+        log_non_wandb_trackers(accelerator, snapshot(step=8))
+
+        wandb_tracker.log.assert_not_called()
+        tensorboard.log.assert_called_once_with(
+            {"optimizer/learning_rate": 1e-4, "train/loss": 0.25}, step=8
+        )
+        comet.log.assert_called_once_with(
+            {"optimizer/learning_rate": 1e-4, "train/loss": 0.25}, step=8
+        )
+
+    def test_enabled_failure_is_visible_and_warn_policy_keeps_other_trackers_available(self):
+        wandb_tracker = FakeTracker("wandb")
+        wandb_tracker.log.side_effect = RuntimeError("network down")
+        tensorboard = FakeTracker("tensorboard")
+        accelerator = FakeAccelerator([wandb_tracker, tensorboard])
+        sink = WandbDiagnosticsSink(accelerator, enabled=True, failure_policy="warn")
+
+        log_non_wandb_trackers(accelerator, snapshot())
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="ERROR") as captured:
+            self.assertFalse(sink.emit(snapshot()))
+
+        self.assertEqual(sink.status, "error")
+        self.assertIn("network down", captured.output[0])
+        tensorboard.log.assert_called_once()
+
+    def test_raise_and_disable_failure_policies_are_explicit(self):
+        raising_tracker = FakeTracker("wandb")
+        raising_tracker.log.side_effect = RuntimeError("bad run")
+        raising = WandbDiagnosticsSink(
+            FakeAccelerator([raising_tracker]), enabled=True, failure_policy="raise"
+        )
+        with self.assertRaisesRegex(RuntimeError, "bad run"):
+            raising.emit(snapshot())
+
+        disabling_tracker = FakeTracker("wandb")
+        disabling_tracker.log.side_effect = RuntimeError("bad run")
+        disabling = WandbDiagnosticsSink(
+            FakeAccelerator([disabling_tracker]), enabled=True, failure_policy="disable"
+        )
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="ERROR"):
+            self.assertFalse(disabling.emit(snapshot()))
+        self.assertEqual(disabling.status, "disabled_after_error")
+        self.assertFalse(disabling.emit(snapshot(step=5)))
+        disabling_tracker.log.assert_called_once()
+
+    def test_disabled_or_unavailable_wandb_is_graceful_but_not_silent_when_requested(self):
+        disabled = WandbDiagnosticsSink(FakeAccelerator([]), enabled=False)
+        self.assertFalse(disabled.emit(snapshot()))
+        self.assertEqual(disabled.status, "disabled")
+
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="WARNING") as captured:
+            unavailable = WandbDiagnosticsSink(FakeAccelerator([]), enabled=True)
+        self.assertEqual(unavailable.status, "unavailable")
+        self.assertIn("requested", captured.output[0])
+        self.assertFalse(unavailable.emit(snapshot()))
+
+    def test_run_identity_reports_resume_and_offline_mode(self):
+        run = SimpleNamespace(
+            id="stable-run-id",
+            name="continued-run",
+            resumed=True,
+            settings=SimpleNamespace(mode="offline"),
+        )
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([FakeTracker("wandb", run=run)]),
+            enabled=True,
+        )
+
+        self.assertEqual(sink.run_identity.run_id, "stable-run-id")
+        self.assertEqual(sink.run_identity.run_name, "continued-run")
+        self.assertTrue(sink.run_identity.resumed)
+        self.assertEqual(sink.run_identity.mode, "offline")
+
+    def test_environment_offline_mode_is_reported_when_sdk_settings_are_unavailable(self):
+        with patch.dict(os.environ, {"WANDB_MODE": "offline"}):
+            sink = WandbDiagnosticsSink(
+                FakeAccelerator([FakeTracker("wandb", run=SimpleNamespace(id="run"))]),
+                enabled=True,
+            )
+        self.assertEqual(sink.run_identity.mode, "offline")
+
+    def test_validation_gallery_has_namespaced_keys_and_captions(self):
+        fake_wandb = FakeWandb()
+        tracker = FakeTracker("wandb")
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([tracker]), enabled=True, wandb_module=fake_wandb
+        )
+        images = {"portrait": [Image.new("RGB", (16, 16)), Image.new("RGB", (32, 32))]}
+
+        self.assertTrue(sink.emit_validation(images, [512, (768, 512)], layout="gallery", step=20))
+
+        payload = tracker.log.call_args.args[0]
+        self.assertEqual(
+            set(payload),
+            {"validation/images/portrait/0_512", "validation/images/portrait/1_768x512"},
+        )
+        self.assertEqual(fake_wandb.images[0].caption, "portrait - 512")
+        self.assertEqual(fake_wandb.images[1].caption, "portrait - 768x512")
+        self.assertEqual(tracker.log.call_args.kwargs["step"], 20)
+
+    def test_validation_table_has_prompt_resolution_columns_and_captioned_media(self):
+        fake_wandb = FakeWandb()
+        tracker = FakeTracker("wandb")
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([tracker]), enabled=True, wandb_module=fake_wandb
+        )
+
+        sink.emit_validation(
+            {"cat": [Image.new("RGB", (8, 8))]},
+            [(1024, 768), 512],
+            layout="table",
+            step=3,
+        )
+
+        payload = tracker.log.call_args.args[0]
+        table = payload["validation/images_table"]
+        self.assertEqual(table.columns, ["prompt", "1024x768", "512"])
+        self.assertEqual(table.data[0][0], "cat")
+        self.assertEqual(table.data[0][1].caption, "cat - 1024x768")
+        self.assertIsNone(table.data[0][2])
+
+    def test_validation_image_router_uses_shared_sink_and_preserves_tensorboard(self):
+        sink = MagicMock()
+        wandb_tracker = FakeTracker("wandb")
+        tensorboard = FakeTracker("tensorboard")
+        tensorboard.log_images = MagicMock()
+        accelerator = FakeAccelerator([wandb_tracker, tensorboard])
+        accelerator._simpletuner_wandb_diagnostics_sink = sink
+        config = SimpleNamespace(tracker_image_layout="gallery")
+        images = {"sample": [Image.new("RGB", (8, 8))]}
+
+        with patch(
+            "simpletuner.helpers.training.validation_images.StateTracker.get_global_step",
+            return_value=11,
+        ):
+            log_images_to_trackers(accelerator, images, [512], config)
+
+        sink.emit_validation.assert_called_once_with(images, [512], layout="gallery", step=11)
+        wandb_tracker.log.assert_not_called()
+        tensorboard.log_images.assert_called_once()
+
+    def test_trainer_enriches_step_metrics_with_runtime_throughput_data_and_gpu_memory(self):
+        trainer = object.__new__(Trainer)
+        trainer.accelerator = SimpleNamespace(num_processes=2)
+        trainer.config = SimpleNamespace(
+            train_batch_size=3,
+            gradient_accumulation_steps=4,
+            base_model_precision="nf4-bnb",
+            sdnq_compile_mode="eager",
+        )
+        trainer.iteration_tracker = SimpleNamespace(latest_step_duration=2.0)
+
+        with patch("simpletuner.helpers.training.trainer.torch.cuda.is_available", return_value=True), patch(
+            "simpletuner.helpers.training.trainer.torch.cuda.memory_allocated", return_value=1024
+        ), patch("simpletuner.helpers.training.trainer.torch.cuda.memory_reserved", return_value=2048), patch(
+            "simpletuner.helpers.training.trainer.torch.cuda.max_memory_allocated", return_value=4096
+        ):
+            enriched = trainer._enrich_step_diagnostics({"train_loss": 0.5})
+
+        self.assertEqual(enriched["step_seconds"], 2.0)
+        self.assertEqual(enriched["steps_per_second"], 0.5)
+        self.assertEqual(enriched["samples_per_second"], 12.0)
+        self.assertEqual(enriched["batch_size"], 3)
+        self.assertEqual(enriched["gradient_accumulation_steps"], 4)
+        self.assertEqual(enriched["world_size"], 2)
+        self.assertEqual(enriched["memory_allocated_bytes"], 1024)
+        self.assertEqual(enriched["memory_reserved_bytes"], 2048)
+        self.assertEqual(enriched["memory_peak_allocated_bytes"], 4096)
+        self.assertEqual(enriched["quantization"], "nf4-bnb")
+        self.assertEqual(enriched["compile_mode"], "eager")
+
+    def test_trainer_emits_one_shared_snapshot_to_wandb_and_other_trackers(self):
+        wandb_sink = MagicMock()
+        tensorboard = FakeTracker("tensorboard")
+        wandb_tracker = FakeTracker("wandb")
+        trainer = object.__new__(Trainer)
+        trainer.accelerator = FakeAccelerator([wandb_tracker, tensorboard])
+        trainer.config = SimpleNamespace(report_to="wandb")
+        trainer.wandb_diagnostics_sink = wandb_sink
+        trainer.iteration_tracker = SimpleNamespace(latest_step_duration=None)
+
+        result = trainer._emit_training_diagnostics(
+            step=14,
+            metrics={"train_loss": 0.25, "learning_rate": 1e-4},
+            wandb_media={"diagnostics/scatter": "plot"},
+        )
+
+        self.assertEqual(result.step, 14)
+        self.assertEqual(result.metrics["train/loss"], 0.25)
+        wandb_sink.emit.assert_called_once_with(result, media={"diagnostics/scatter": "plot"})
+        tensorboard.log.assert_called_once_with(dict(result.metrics), step=14)
+        wandb_tracker.log.assert_not_called()
+
+    def test_trainer_attaches_sink_once_with_configured_failure_policy(self):
+        tracker = FakeTracker("wandb")
+        trainer = object.__new__(Trainer)
+        trainer.accelerator = FakeAccelerator([tracker])
+        trainer.config = SimpleNamespace(report_to="wandb", wandb_failure_policy="raise")
+        trainer.wandb_diagnostics_sink = None
+
+        first = trainer._ensure_wandb_diagnostics_sink()
+        second = trainer._ensure_wandb_diagnostics_sink()
+
+        self.assertIs(first, second)
+        self.assertIs(trainer.accelerator._simpletuner_wandb_diagnostics_sink, first)
+        self.assertEqual(first.failure_policy, "raise")
+
+
+if __name__ == "__main__":
+    unittest.main()

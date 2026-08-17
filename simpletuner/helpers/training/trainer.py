@@ -102,6 +102,12 @@ from simpletuner.helpers.training.script_runner import run_hook_script
 from simpletuner.helpers.training.sdnq_compile import configure_sdnq_compile_mode
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.validation import Validation, prepare_validation_prompt_list
+from simpletuner.helpers.training.wandb_diagnostics import (
+    WandbDiagnosticsSink,
+    log_non_wandb_trackers,
+    snapshot_from_step_metrics,
+    wandb_requested,
+)
 from simpletuner.helpers.training.wrappers import unwrap_model
 from simpletuner.helpers.utils import ramtorch as ramtorch_utils
 from simpletuner.helpers.utils.checkpoint_manager import (
@@ -265,6 +271,7 @@ class Trainer:
     sidecar_is_schedulefree = False
     sidecar_scheduler_disabled = False
     publishing_manager = None
+    wandb_diagnostics_sink = None
     _cleanup_invoked = False
 
     def __init__(
@@ -288,6 +295,7 @@ class Trainer:
         self.webhook_handler = None
         self.custom_tracker = None
         self.publishing_manager = None
+        self.wandb_diagnostics_sink = None
         self.should_abort = False
         self._external_abort_checker = None
         self._manual_validation_consumer: Optional[Callable[[], bool]] = None
@@ -516,6 +524,81 @@ class Trainer:
             run_name = "simpletuner-training-run"
 
         return project_name, run_name
+
+    def _ensure_wandb_diagnostics_sink(self) -> WandbDiagnosticsSink:
+        existing = getattr(self, "wandb_diagnostics_sink", None)
+        if existing is not None:
+            return existing
+        failure_policy = str(
+            getattr(self.config, "wandb_failure_policy", None)
+            or os.environ.get("SIMPLETUNER_WANDB_FAILURE_POLICY", "warn")
+        ).strip().lower()
+        sink = WandbDiagnosticsSink(
+            self.accelerator,
+            enabled=wandb_requested(getattr(self.config, "report_to", None)),
+            failure_policy=failure_policy,
+        )
+        self.wandb_diagnostics_sink = sink
+        self.accelerator._simpletuner_wandb_diagnostics_sink = sink
+        return sink
+
+    def _enrich_step_diagnostics(self, metrics: Mapping[str, Any]) -> dict[str, Any]:
+        enriched = dict(metrics)
+        duration = getattr(getattr(self, "iteration_tracker", None), "latest_step_duration", None)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+            duration = float(duration)
+            enriched.setdefault("step_seconds", duration)
+            enriched.setdefault("steps_per_second", 1.0 / duration)
+
+        batch_size = getattr(self.config, "train_batch_size", None)
+        accumulation = getattr(self.config, "gradient_accumulation_steps", None)
+        world_size = getattr(self.accelerator, "num_processes", 1)
+        if isinstance(batch_size, int) and batch_size > 0:
+            enriched.setdefault("batch_size", batch_size)
+        if isinstance(accumulation, int) and accumulation > 0:
+            enriched.setdefault("gradient_accumulation_steps", accumulation)
+        if isinstance(world_size, int) and world_size > 0:
+            enriched.setdefault("world_size", world_size)
+        if (
+            isinstance(duration, float)
+            and isinstance(batch_size, int)
+            and batch_size > 0
+            and isinstance(accumulation, int)
+            and accumulation > 0
+            and isinstance(world_size, int)
+            and world_size > 0
+        ):
+            enriched.setdefault("samples_per_second", batch_size * accumulation * world_size / duration)
+
+        quantization = getattr(self.config, "base_model_precision", None)
+        if quantization not in (None, ""):
+            enriched.setdefault("quantization", str(quantization))
+        compile_mode = getattr(self.config, "sdnq_compile_mode", None)
+        if compile_mode in (None, ""):
+            compile_mode = getattr(self.config, "torch_compile_mode", None)
+        if compile_mode not in (None, ""):
+            enriched.setdefault("compile_mode", str(compile_mode))
+
+        if torch.cuda.is_available():
+            try:
+                enriched.setdefault("memory_allocated_bytes", int(torch.cuda.memory_allocated()))
+                enriched.setdefault("memory_reserved_bytes", int(torch.cuda.memory_reserved()))
+                enriched.setdefault("memory_peak_allocated_bytes", int(torch.cuda.max_memory_allocated()))
+            except Exception as error:
+                logger.warning("Unable to sample CUDA memory diagnostics: %s", error)
+        return enriched
+
+    def _emit_training_diagnostics(
+        self,
+        *,
+        step: int,
+        metrics: Mapping[str, Any],
+        wandb_media: Optional[Mapping[str, Any]] = None,
+    ):
+        snapshot = snapshot_from_step_metrics(step, self._enrich_step_diagnostics(metrics))
+        log_non_wandb_trackers(self.accelerator, snapshot)
+        self._ensure_wandb_diagnostics_sink().emit(snapshot, media=wandb_media)
+        return snapshot
 
     def _load_custom_tracker(self, module_name: str, run_name: str, logging_dir: Optional[str]) -> GeneralTracker:
         """
@@ -5284,6 +5367,8 @@ class Trainer:
                         job_id=self.job_id,
                     )
                     self._emit_event(event)
+            self.wandb_diagnostics_sink = None
+            self._ensure_wandb_diagnostics_sink()
             event = notification_event(
                 message="Training configuration initialized",
                 title="Training Config",
@@ -7194,6 +7279,7 @@ class Trainer:
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 wandb_logs = {}
+                wandb_media = {}
                 if self.accelerator.sync_gradients:
                     try:
                         if self.config.peft_lora_mode == "singlora":
@@ -7284,7 +7370,7 @@ class Trainer:
                         self.accelerator.wait_for_everyone()
 
                     # Log scatter plot to wandb
-                    if self.config.report_to == "wandb" and self.accelerator.is_main_process:
+                    if wandb_requested(self.config.report_to) and self.accelerator.is_main_process:
                         # Prepare the data for the scatter plot
                         if self.timesteps_buffer:
                             if self._timesteps_scatter_table is None:
@@ -7292,7 +7378,7 @@ class Trainer:
                             for iteration, timestep in self.timesteps_buffer:
                                 self._timesteps_scatter_table.add_data(iteration, timestep)
                             if not self._timesteps_scatter_logged:
-                                wandb_logs["timesteps_scatter"] = wandb.plot.scatter(
+                                wandb_media["diagnostics/timesteps_scatter"] = wandb.plot.scatter(
                                     self._timesteps_scatter_table,
                                     "global_step",
                                     "timestep",
@@ -7300,7 +7386,7 @@ class Trainer:
                                 )
                                 self._timesteps_scatter_logged = True
                             else:
-                                wandb_logs["timesteps_scatter_table"] = self._timesteps_scatter_table
+                                wandb_media["diagnostics/timesteps_scatter_table"] = self._timesteps_scatter_table
                         # Experimental TwinFlow trajectory map (theory may be inaccurate; for debugging only).
                         if getattr(self.config, "twinflow_enabled", False) and self.twinflow_traj_buffer:
                             if self._twinflow_traj_table is None:
@@ -7308,7 +7394,7 @@ class Trainer:
                             for step_id, sigma_val, tt_val, sign_val in self.twinflow_traj_buffer:
                                 self._twinflow_traj_table.add_data(step_id, sigma_val, tt_val, sign_val)
                             if not self._twinflow_traj_logged:
-                                wandb_logs["twinflow_traj_map"] = wandb.plot.scatter(
+                                wandb_media["diagnostics/twinflow_trajectory"] = wandb.plot.scatter(
                                     self._twinflow_traj_table,
                                     "sigma",
                                     "tt",
@@ -7316,7 +7402,7 @@ class Trainer:
                                 )
                                 self._twinflow_traj_logged = True
                             else:
-                                wandb_logs["twinflow_traj_table"] = self._twinflow_traj_table
+                                wandb_media["diagnostics/twinflow_trajectory_table"] = self._twinflow_traj_table
 
                     # Clear buffers
                     self.timesteps_buffer = []
@@ -7416,16 +7502,18 @@ class Trainer:
                                 all_accumulated_losses=all_accumulated_losses
                             )
                             logger.debug(f"Tracking information: {tracker_table}")
-                            wandb_logs.update(tracker_table)
+                            for tracker_key, tracker_value in tracker_table.items():
+                                if str(tracker_key).startswith("chart/"):
+                                    wandb_media[str(tracker_key)] = tracker_value
+                                else:
+                                    wandb_logs[str(tracker_key)] = tracker_value
                         self.mark_optimizer_train()
 
-                    try:
-                        self.accelerator.log(
-                            wandb_logs,
-                            step=self.state["global_step"],
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to log to accelerator; ignoring error: {e}")
+                    self._emit_training_diagnostics(
+                        step=self.state["global_step"],
+                        metrics=wandb_logs,
+                        wandb_media=wandb_media,
+                    )
 
                     # Reset some values for the next go.
                     self.train_loss = 0.0
