@@ -21,7 +21,9 @@ if "trainingsample" not in sys.modules:
     trainingsample_stub.__spec__ = importlib.machinery.ModuleSpec("trainingsample", loader=None)
     sys.modules["trainingsample"] = trainingsample_stub
 
-if "imageio" not in sys.modules:
+try:
+    import imageio  # noqa: F401
+except ImportError:
 
     class _DummyWriter:
         def __enter__(self):

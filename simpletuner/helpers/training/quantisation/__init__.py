@@ -209,7 +209,18 @@ def _build_torchao_quant_type(quant_type: Any, quant_type_kwargs: Mapping[str, A
             f"{', '.join(sorted(TORCHAO_QUANT_TYPE_CONFIG_MAP))}."
         )
     config_cls = getattr(quant_api, config_cls_name)
-    return config_cls(**_normalize_torchao_quant_type_kwargs(quant_type_kwargs))
+    normalized_kwargs = _normalize_torchao_quant_type_kwargs(quant_type_kwargs)
+    if (
+        config_cls_name == "Int8WeightOnlyConfig"
+        and normalized_kwargs.get("group_size") is not None
+        and normalized_kwargs.get("version", 2) == 2
+    ):
+        if "granularity" in normalized_kwargs:
+            raise ValueError("Use either group_size or granularity for int8 weight-only TorchAO quantization, not both.")
+        from torchao.quantization.granularity import PerGroup
+
+        normalized_kwargs["granularity"] = PerGroup(normalized_kwargs.pop("group_size"))
+    return config_cls(**normalized_kwargs)
 
 
 def _split_torchao_config_kwargs(torchao_cls, override_dict: dict[str, Any], quant_type_kwargs: Mapping[str, Any]):

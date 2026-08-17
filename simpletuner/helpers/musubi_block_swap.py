@@ -311,7 +311,11 @@ class MusubiBlockSwapManager:
         with torch.no_grad():
             if _module_has_quanto_tensor(module) or _module_has_sdnq_payload(module):
                 _move_module_without_swapping_quantized_params(module, device)
-            elif device.type == "cpu" and any(_module_has_trainable_local_state(child) for child in module.modules()):
+            elif (
+                device.type == "cpu"
+                and any(_module_has_trainable_local_state(child) for child in module.modules())
+                and any(not parameter.requires_grad for parameter in module.parameters())
+            ):
                 _move_module_without_swapping_quantized_params(module, device)
             else:
                 module.to(device)

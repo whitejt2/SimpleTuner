@@ -405,7 +405,10 @@ try:
     from torchao.prototype.quantized_training import int8_weight_only_quantized_training
     from torchao.prototype.quantized_training.int8 import Int8QuantizedTrainingLinearWeight
     from torchao.quantization import Float8Tensor, IntxUnpackedToInt8Tensor
-    from torchao.quantization.linear_activation_quantized_tensor import LinearActivationQuantizedTensor
+    try:
+        from torchao.quantization.linear_activation_quantized_tensor import LinearActivationQuantizedTensor
+    except ImportError:
+        LinearActivationQuantizedTensor = ()
     from torchao.quantization.quant_api import (
         Float8DynamicActivationFloat8WeightConfig,
         Float8DynamicActivationInt4WeightConfig,

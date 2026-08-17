@@ -78,7 +78,8 @@ class TestTorchAoPipelineQuantization(unittest.TestCase):
         )
 
         self.assertIsInstance(config.quant_type, self.Int8WeightOnlyConfig)
-        self.assertEqual(config.quant_type.group_size, 64)
+        self.assertIsNone(config.quant_type.group_size)
+        self.assertEqual(config.quant_type.granularity.group_size, 64)
         self.assertTrue(config.include_input_output_embeddings)
 
     def test_torchao_pipeline_supports_dynamic_activation_int4_weight_configs(self):

@@ -131,6 +131,19 @@ class MusubiBlockSwapTests(unittest.TestCase):
         self.assertEqual(block.adapter_scalar.device.type, device.type)
         self.assertEqual(block[0].weight.device.type, "cpu")
 
+    def test_stream_out_moves_fully_trainable_block_to_offload_device(self):
+        device = self._accelerator_device()
+        block = nn.Sequential(nn.Linear(4, 4), nn.SiLU(), nn.Linear(4, 4)).to(device)
+        manager = MusubiBlockSwapManager(
+            block_indices=[0],
+            offload_device=torch.device("cpu"),
+            logger=logging.getLogger(__name__),
+        )
+
+        manager.stream_out(block)
+
+        self.assertTrue(_module_on_device(block, torch.device("cpu")))
+
 
 if __name__ == "__main__":
     unittest.main()

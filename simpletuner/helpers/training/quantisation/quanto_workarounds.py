@@ -155,6 +155,7 @@ class WeightQBytesLinearFunction(optimum.quanto.tensor.function.QuantizedLinearF
     @staticmethod
     def forward(ctx, input, other, bias=None):
         ctx.save_for_backward(input, other)
+        ctx._simpletuner_bias_metadata = None if bias is None else (bias.device, bias.dtype)
         input_device = getattr(input, "device", None)
         if input_device is None and hasattr(input, "_data"):
             input_device = input._data.device
@@ -256,6 +257,7 @@ def _device_aware_qlf_forward(ctx, input, other, bias=None):
     """
     global _quanto_native_failed
 
+    ctx._simpletuner_bias_metadata = None if bias is None else (bias.device, bias.dtype)
     _debug_devices("qlf_forward.enter", input, other, bias)
     input_device = input.device if hasattr(input, "device") else None
 
@@ -332,6 +334,10 @@ def reshape_qlf_backward(ctx, gO):
         dim = tuple(range(gO.ndim - 1))
         try:
             bias_gO = gO.sum(dim)
+            bias_metadata = getattr(ctx, "_simpletuner_bias_metadata", None)
+            if bias_metadata is not None:
+                bias_device, bias_dtype = bias_metadata
+                bias_gO = bias_gO.to(device=bias_device, dtype=bias_dtype, non_blocking=True)
         except RuntimeError:
             _debug_devices("qlf_backward.bias_grad_failed", gO)
             raise

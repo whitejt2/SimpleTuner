@@ -118,6 +118,8 @@ class QuantoWorkaroundsTests(unittest.TestCase):
 
         self.assertIsNotNone(input_tensor.grad)
         self.assertEqual(input_tensor.grad.device.type, device.type)
+        self.assertIsNotNone(model.linear.bias.grad)
+        self.assertEqual(model.linear.bias.grad.device.type, "cpu")
 
     def test_quantized_backward_recovers_offloaded_saved_activation(self):
         if not torch.cuda.is_available():

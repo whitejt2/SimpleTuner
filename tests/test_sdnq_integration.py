@@ -3,6 +3,53 @@ import unittest
 import torch
 
 
+class TestSDNQWorkarounds(unittest.TestCase):
+    def test_registers_triton_allocator_for_cuda_scratch_buffers(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is required for the Triton scratch allocator")
+
+        try:
+            import triton.runtime._allocation as triton_allocation
+        except ImportError:
+            self.skipTest("Triton is not installed")
+
+        from simpletuner.helpers.training.sdnq_workarounds import apply_sdnq_workarounds
+
+        triton_allocation._allocator.set(triton_allocation._NULL_ALLOCATOR)
+        apply_sdnq_workarounds()
+
+        allocator = triton_allocation._allocator.get()
+        self.assertTrue(getattr(allocator, "_simpletuner_sdnq_allocator", False))
+        stream = torch.cuda.current_stream().cuda_stream
+        scratch = allocator(64, 16, stream)
+        self.assertNotIsInstance(scratch, torch.Tensor)
+        self.assertNotEqual(scratch.data_ptr(), 0)
+        self.assertEqual(scratch.stream, stream)
+
+    def test_sdnq_scaled_mm_restores_allocator_at_dispatch(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is required for the Triton scratch allocator")
+
+        try:
+            import sdnq.kernel_wrappers as kernel_wrappers
+            import triton.runtime._allocation as triton_allocation
+        except ImportError:
+            self.skipTest("SDNQ and Triton are required")
+
+        from simpletuner.helpers.training.sdnq_workarounds import apply_sdnq_workarounds
+
+        apply_sdnq_workarounds()
+        self.assertTrue(getattr(kernel_wrappers.sdnq_scaled_mm, "_simpletuner_allocator_guard", False))
+
+        triton_allocation._allocator.set(triton_allocation._NULL_ALLOCATOR)
+        a = torch.randint(-127, 128, (64, 64), device="cuda", dtype=torch.int8)
+        b = torch.randint(-127, 128, (64, 64), device="cuda", dtype=torch.int8)
+        scale = torch.ones(64, device="cuda", dtype=torch.float32)
+        result = kernel_wrappers.sdnq_scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        self.assertEqual(tuple(result.shape), (64, 64))
+
+
 class TestSDNQPrecisionLevels(unittest.TestCase):
     """Test that SDNQ precision levels are correctly registered."""
 
