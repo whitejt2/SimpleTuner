@@ -11,6 +11,11 @@ from typing import Any, Mapping, Optional, Sequence
 
 from PIL import Image
 
+from simpletuner.helpers.training.artifact_redaction import (
+    DEFAULT_MAX_LOG_BYTES,
+    redact_text,
+    stage_redacted_artifacts,
+)
 from simpletuner.helpers.training.diagnostics import (
     DiagnosticNamespace,
     DiagnosticsCollector,
@@ -131,7 +136,7 @@ class WandbDiagnosticsSink:
         return self._wandb
 
     def _handle_failure(self, operation: str, error: Exception) -> bool:
-        logger.error("W&B diagnostics %s failed: %s", operation, error, exc_info=True)
+        logger.error("W&B diagnostics %s failed: %s", operation, redact_text(str(error)))
         if self.failure_policy == "raise":
             raise error
         if self.failure_policy == "disable":
@@ -227,6 +232,43 @@ class WandbDiagnosticsSink:
             self.tracker.log(payload, step=step)
         except Exception as error:
             return self._handle_failure("validation media logging", error)
+        self.status = "active"
+        return True
+
+    def upload_redacted_run_artifacts(
+        self,
+        *,
+        config: Any,
+        logs: Optional[Mapping[str, Any]] = None,
+        enabled: bool,
+        artifact_name: str,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    ) -> bool:
+        """Upload explicitly enabled redacted config/log files without touching sources."""
+
+        if not enabled or not self._can_emit():
+            return False
+        run = _wandb_run(self.tracker)
+        log_artifact = getattr(run, "log_artifact", None) or getattr(self.tracker, "log_artifact", None)
+        if not callable(log_artifact):
+            return self._handle_failure("run artifact upload", RuntimeError("W&B run cannot log artifacts"))
+        try:
+            with stage_redacted_artifacts(config, logs, max_log_bytes=max_log_bytes) as staged:
+                artifact = self._wandb_module().Artifact(
+                    artifact_name,
+                    type="run-diagnostics",
+                    metadata={
+                        "run_id": self.run_identity.run_id,
+                        "mode": self.run_identity.mode,
+                        "redacted": True,
+                    },
+                )
+                for path in staged.files:
+                    remote_name = "config.json" if path.name == "config.json" else f"logs/{path.name}"
+                    artifact.add_file(str(path), name=remote_name, policy="mutable")
+                log_artifact(artifact)
+        except Exception as error:
+            return self._handle_failure("run artifact upload", error)
         self.status = "active"
         return True
 

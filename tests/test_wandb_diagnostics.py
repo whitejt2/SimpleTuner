@@ -1,5 +1,7 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -36,6 +38,7 @@ class FakeWandb:
     def __init__(self):
         self.images = []
         self.tables = []
+        self.artifacts = []
 
     def Image(self, image, caption=None):
         result = SimpleNamespace(kind="image", image=image, caption=caption)
@@ -47,6 +50,14 @@ class FakeWandb:
         table.add_data = lambda *row: table.data.append(list(row))
         self.tables.append(table)
         return table
+
+    def Artifact(self, name, type, metadata=None):
+        artifact = SimpleNamespace(name=name, type=type, metadata=metadata or {}, files=[])
+        artifact.add_file = lambda path, name, policy="mutable": artifact.files.append(
+            {"path": path, "name": name, "policy": policy, "exists_during_add": Path(path).exists()}
+        )
+        self.artifacts.append(artifact)
+        return artifact
 
 
 def snapshot(step=4):
@@ -160,6 +171,22 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         self.assertEqual(sink.status, "error")
         self.assertIn("network down", captured.output[0])
         tensorboard.log.assert_called_once()
+
+    def test_warn_policy_redacts_credentials_and_local_paths_from_sdk_errors(self):
+        tracker = FakeTracker("wandb")
+        tracker.log.side_effect = RuntimeError(
+            "request https://alice:private-password@example.com failed at /home/alice/private/run"
+        )
+        sink = WandbDiagnosticsSink(FakeAccelerator([tracker]), enabled=True, failure_policy="warn")
+
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="ERROR") as captured:
+            self.assertFalse(sink.emit(snapshot()))
+
+        rendered = "\n".join(captured.output)
+        self.assertNotIn("alice", rendered)
+        self.assertNotIn("private-password", rendered)
+        self.assertIn("[REDACTED]", rendered)
+        self.assertIn("[REDACTED_PATH]", rendered)
 
     def test_raise_and_disable_failure_policies_are_explicit(self):
         raising_tracker = FakeTracker("wandb")
@@ -276,6 +303,48 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         sink.emit_validation.assert_called_once_with(images, [512], layout="gallery", step=11)
         wandb_tracker.log.assert_not_called()
         tensorboard.log_images.assert_called_once()
+
+    def test_run_artifacts_are_explicit_opt_in_and_do_not_delete_local_sources(self):
+        fake_wandb = FakeWandb()
+        run = SimpleNamespace(id="run-id", log_artifact=MagicMock())
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([FakeTracker("wandb", run=run)]),
+            enabled=True,
+            wandb_module=fake_wandb,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "trainer.log"
+            log_path.write_text("token=hf_private_log_value", encoding="utf-8")
+
+            self.assertFalse(
+                sink.upload_redacted_run_artifacts(
+                    config={"learning_rate": 1e-4},
+                    logs={"trainer": log_path},
+                    enabled=False,
+                    artifact_name="run-diagnostics",
+                )
+            )
+            self.assertTrue(log_path.exists())
+            self.assertEqual(fake_wandb.artifacts, [])
+            run.log_artifact.assert_not_called()
+
+            self.assertTrue(
+                sink.upload_redacted_run_artifacts(
+                    config={"learning_rate": 1e-4, "token": "hf_private_config_value"},
+                    logs={"trainer": log_path},
+                    enabled=True,
+                    artifact_name="run-diagnostics",
+                )
+            )
+            self.assertTrue(log_path.exists())
+
+        artifact = fake_wandb.artifacts[0]
+        self.assertEqual(artifact.type, "run-diagnostics")
+        self.assertEqual({item["name"] for item in artifact.files}, {"config.json", "logs/trainer.log"})
+        self.assertTrue(all(item["policy"] == "mutable" for item in artifact.files))
+        self.assertTrue(all(item["exists_during_add"] for item in artifact.files))
+        self.assertTrue(all(not Path(item["path"]).exists() for item in artifact.files))
+        run.log_artifact.assert_called_once_with(artifact)
 
     def test_trainer_enriches_step_metrics_with_runtime_throughput_data_and_gpu_memory(self):
         trainer = object.__new__(Trainer)
