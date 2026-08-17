@@ -190,5 +190,44 @@ class TestValidationStartFields(unittest.TestCase):
                 self.assertEqual(min_rules[0].value, 0)
 
 
+class TestCrepaVisionProviderField(unittest.TestCase):
+    """Ensure CREPA exposes one canonical, validated vision-provider field."""
+
+    CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
+
+    def setUp(self):
+        from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
+
+        self.registry = FieldRegistry()
+
+    def test_crepa_remains_opt_in_and_documents_exact_cradio_uri(self):
+        enabled = self.registry.get_field("crepa_enabled")
+        encoder = self.registry.get_field("crepa_encoder")
+
+        self.assertFalse(enabled.default_value)
+        self.assertIn(self.CRADIO_URI, encoder.help_text)
+        self.assertIn(self.CRADIO_URI, encoder.tooltip)
+
+    def test_crepa_model_is_a_cli_alias_not_duplicate_canonical_state(self):
+        encoder = self.registry.get_field("crepa_encoder")
+
+        self.assertIn("--crepa_model", encoder.aliases)
+        self.assertIsNone(self.registry.get_field("crepa_model"))
+
+    def test_provider_field_accepts_supported_values_and_rejects_malformed_uri(self):
+        for value in ("dinov2_vitg14", "qwen3-vl-4b", self.CRADIO_URI):
+            with self.subTest(value=value):
+                self.assertEqual(self.registry.validate_field_value("crepa_encoder", value), [])
+
+        for value in (
+            "qwen3",
+            "radio:c-radio_v4-h:adaptor=unknown",
+            "radio:c-radio_v4-h:adaptor=siglip2-g:adaptor=backbone",
+        ):
+            with self.subTest(value=value):
+                errors = self.registry.validate_field_value("crepa_encoder", value)
+                self.assertEqual(errors, ["Use a supported DINOv2/Qwen-VL identifier or RADIO provider URI."])
+
+
 if __name__ == "__main__":
     unittest.main()

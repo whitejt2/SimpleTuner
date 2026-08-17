@@ -41,6 +41,8 @@ class FakeKrea2VAE(torch.nn.Module):
 
 
 class Krea2VendoredModelTests(unittest.TestCase):
+    CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
+
     def test_model_registry_resolves_krea2(self):
         registry_entry = ModelRegistry.get("krea2")
         model_class = registry_entry.get_real_class() if hasattr(registry_entry, "get_real_class") else registry_entry
@@ -68,6 +70,50 @@ class Krea2VendoredModelTests(unittest.TestCase):
         )
 
         self.assertTrue(args.krea2_reference_latents)
+
+    def test_krea2_config_validator_rejects_unet_repa(self):
+        results = Krea2._validate_krea2_specific({"urepa_enabled": True})
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].field, "urepa_enabled")
+        self.assertEqual(results[0].level, "error")
+        self.assertIn("UNet", results[0].message)
+
+    def test_krea2_config_validator_accepts_cradio_crepa(self):
+        results = Krea2._validate_krea2_specific(
+            {
+                "crepa_enabled": True,
+                "crepa_feature_source": "encoder",
+                "crepa_encoder": self.CRADIO_URI,
+                "urepa_enabled": False,
+            }
+        )
+
+        self.assertEqual(results, [])
+
+    def test_krea2_config_validator_rejects_malformed_external_provider(self):
+        results = Krea2._validate_krea2_specific(
+            {
+                "crepa_enabled": True,
+                "crepa_feature_source": "encoder",
+                "crepa_model": "radio:c-radio_v4-h:adaptor=unknown",
+            }
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].field, "crepa_encoder")
+        self.assertIn("Unsupported RADIO adaptor", results[0].message)
+
+    def test_krea2_config_validator_ignores_encoder_when_internal_features_selected(self):
+        results = Krea2._validate_krea2_specific(
+            {
+                "crepa_enabled": True,
+                "crepa_feature_source": "backbone",
+                "crepa_encoder": "not-a-provider",
+            }
+        )
+
+        self.assertEqual(results, [])
 
     def test_model_components_are_local_simpletuner_classes(self):
         self.assertEqual(Krea2Pipeline.__module__, "simpletuner.helpers.models.krea2.pipeline")

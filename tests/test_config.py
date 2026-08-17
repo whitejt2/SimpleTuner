@@ -71,3 +71,37 @@ class QuietLogs:
 def setup_test_environment():
     """Set up test environment with minimal logging and warnings."""
     pass  # Configuration is done at module import time
+
+
+class CrepaProviderCliTests(__import__("unittest").TestCase):
+    CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
+
+    @staticmethod
+    def _required_args():
+        return [
+            "--model_family",
+            "krea2",
+            "--output_dir",
+            "/tmp/simpletuner-test",
+            "--model_type",
+            "lora",
+            "--optimizer",
+            "adamw_bf16",
+            "--data_backend_config",
+            "/tmp/backend.json",
+        ]
+
+    def test_generated_parser_accepts_cradio_uri(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(self._required_args() + ["--crepa_encoder", self.CRADIO_URI])
+
+        self.assertEqual(args.crepa_encoder, self.CRADIO_URI)
+
+    def test_legacy_crepa_model_alias_targets_canonical_destination(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(self._required_args() + ["--crepa_model", self.CRADIO_URI])
+
+        self.assertEqual(args.crepa_encoder, self.CRADIO_URI)
+        self.assertFalse(hasattr(args, "crepa_model"))

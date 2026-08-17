@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 import torch
@@ -7,6 +7,7 @@ from diffusers import AutoencoderKLQwenImage
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, Qwen3VLModel
 
+from simpletuner.helpers.configuration.registry import ConfigRegistry, ValidationResult
 from simpletuner.helpers.models.common import (
     ImageModelFoundation,
     ModelTypes,
@@ -20,6 +21,7 @@ from simpletuner.helpers.models.registry import ModelRegistry
 from simpletuner.helpers.models.tae.types import VideoTAESpec
 from simpletuner.helpers.musubi_block_swap import apply_musubi_pretrained_defaults
 from simpletuner.helpers.training.state_tracker import StateTracker
+from simpletuner.helpers.training.vision_providers import VisionProviderSpec
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,55 @@ class Krea2(ImageModelFoundation):
     PROCESSOR_SUBFOLDER = None
     DEFAULT_LORA_TARGET = ["to_k", "to_q", "to_v", "to_out.0"]
     FUSED_LORA_TARGET = ["to_qkv", "to_out.0"]
+
+    @classmethod
+    def register_config_requirements(cls):
+        """Register Krea-specific representation-alignment validation."""
+        ConfigRegistry.register_validator(
+            "krea2",
+            cls._validate_krea2_specific,
+            "Validates that Krea 2 uses DiT CREPA with a supported vision provider and never enables UNet U-REPA.",
+        )
+
+    @staticmethod
+    def _validate_krea2_specific(config: dict) -> List[ValidationResult]:
+        results: List[ValidationResult] = []
+
+        def value(name, default=None):
+            return config.get(name, config.get(f"--{name}", default))
+
+        if bool(value("urepa_enabled", False)):
+            results.append(
+                ValidationResult(
+                    passed=False,
+                    field="urepa_enabled",
+                    message="Krea 2 is a DiT model; U-REPA is UNet-only and cannot be enabled.",
+                    level="error",
+                    suggestion="Disable U-REPA and use CREPA for Krea 2 representation alignment.",
+                )
+            )
+
+        feature_source = value("crepa_feature_source", "encoder")
+        use_external_provider = feature_source == "encoder" and not bool(value("crepa_use_backbone_features", False))
+        if bool(value("crepa_enabled", False)) and use_external_provider:
+            provider_value = value("crepa_model") or value("crepa_encoder")
+            try:
+                VisionProviderSpec.parse(provider_value)
+            except ValueError as exc:
+                results.append(
+                    ValidationResult(
+                        passed=False,
+                        field="crepa_encoder",
+                        message=str(exc),
+                        level="error",
+                        suggestion=(
+                            "Use a supported DINOv2/Qwen-VL identifier or "
+                            "radio:c-radio_v4-h:adaptor=siglip2-g."
+                        ),
+                    )
+                )
+
+        return results
 
     def tread_init(self):
         from simpletuner.helpers.training.tread import TREADRouter
@@ -552,4 +603,5 @@ class Krea2(ImageModelFoundation):
         return apply_musubi_pretrained_defaults(self.config, args)
 
 
+Krea2.register_config_requirements()
 ModelRegistry.register("krea2", Krea2)

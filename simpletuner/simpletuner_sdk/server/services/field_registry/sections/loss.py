@@ -214,14 +214,36 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
         ConfigField(
             name="crepa_encoder",
             arg_name="--crepa_encoder",
+            aliases=["--crepa_model"],
             ui_label="CREPA Vision Model",
             field_type=FieldType.TEXT,
             tab="training",
             section="loss_functions",
             default_value="dinov2_vitg14",
+            validation_rules=[
+                ValidationRule(
+                    ValidationRuleType.PATTERN,
+                    value=(
+                        r"^(?:dinov2_(?:vits14|vitb14|vitl14|vitg14)|dino_v2_[gs]|dinov2_[gs]|"
+                        r"dinov2-vit[gsbl]14|qwen3[-_]vl(?:[-_]4b)?|"
+                        r"qwen2\.5[-_]vl(?:[-_]7b)?|Qwen/Qwen3-VL-4B-Instruct|"
+                        r"Qwen/Qwen2\.5-VL-7B-Instruct|radio:c-radio_v4-h"
+                        r"(?::(?:adaptor=(?:backbone|siglip2-g|dino_v3|sam3)"
+                        r"(?::revision=[^:\s=]+)?|revision=[^:\s=]+"
+                        r"(?::adaptor=(?:backbone|siglip2-g|dino_v3|sam3))?))?)$"
+                    ),
+                    message="Use a supported DINOv2/Qwen-VL identifier or RADIO provider URI.",
+                )
+            ],
             dependencies=[FieldDependency(field="crepa_enabled", operator="equals", value=True)],
-            help_text="Frozen vision encoder for CREPA feature extraction (DINOv2 by default; Qwen-VL aliases are supported).",
-            tooltip="Use DINOv2 ids like dinov2_vitg14 or Qwen-VL aliases like qwen3-vl-4b and qwen2.5-vl-7b.",
+            help_text=(
+                "Frozen vision provider for CREPA. Use a DINOv2 or Qwen-VL identifier, or the Krea C-RADIO "
+                "provider URI radio:c-radio_v4-h:adaptor=siglip2-g."
+            ),
+            tooltip=(
+                "Examples: dinov2_vitg14, qwen3-vl-4b, or "
+                "radio:c-radio_v4-h:adaptor=siglip2-g. The --crepa_model name remains a CLI alias."
+            ),
             importance=ImportanceLevel.EXPERIMENTAL,
             order=13,
             documentation="OPTIONS.md#--crepa_model",

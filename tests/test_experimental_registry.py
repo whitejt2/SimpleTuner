@@ -84,6 +84,14 @@ class ExperimentalRegistryTests(unittest.TestCase):
             payload = dataclasses.asdict(feature)
             self.assertFalse(forbidden_names.intersection(payload))
 
+    def test_cradio_entry_remains_fork_owned_and_declares_loader_dependencies(self):
+        feature = self.registry.get("cradio-repa")
+
+        self.assertEqual(feature.lifecycle, UpstreamLifecycle.PARTIAL)
+        self.assertEqual(feature.supported_model_families, ("krea2",))
+        self.assertIn("transformers", feature.required_dependencies)
+        self.assertIn("huggingface-hub", feature.required_dependencies)
+
 
 if __name__ == "__main__":
     unittest.main()
