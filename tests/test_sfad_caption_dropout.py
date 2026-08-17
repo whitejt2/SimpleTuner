@@ -11,11 +11,16 @@ from simpletuner.helpers.training.sfad import (
     CaptionStatistics,
     ProtectedPhraseMatcher,
     SFADPolicy,
+    SFADCaptionVariant,
     SFADStatisticsArtifact,
     SFADStatisticsBuilder,
     SFADStatisticsCorruptionError,
     SFADStatisticsSpec,
+    build_sfad_caption_variants,
     caption_records_fingerprint,
+    select_sfad_caption_variant,
+    sfad_variant_cache_key,
+    text_embedding_cache_fingerprint,
 )
 
 
@@ -350,6 +355,132 @@ class SFADPolicyTests(unittest.TestCase):
 
         self.assertEqual(restored.to_dict(), policy.to_dict())
         self.assertEqual(restored.fingerprint(), policy.fingerprint())
+
+
+class SFADCaptionVariantTests(unittest.TestCase):
+    def setUp(self):
+        self.statistics = CaptionStatistics()
+        self.statistics.observe("red fox style blonde portrait jewelry")
+        self.statistics.observe("red fox style blonde closeup")
+        self.policy = SFADPolicy(
+            protected_phrases=["red", "red fox", "red fox style"],
+            p_min=0.45,
+            p_max=0.45,
+            full_strength_steps=1,
+            seed=77,
+        )
+
+    def test_variants_are_bounded_stable_nonempty_and_protect_longest_phrase(self):
+        first = build_sfad_caption_variants(
+            "portrait of RED FOX STYLE, blonde hair jewelry",
+            sample_id="dataset:sample.png",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=5,
+        )
+        second = build_sfad_caption_variants(
+            "portrait of RED FOX STYLE, blonde hair jewelry",
+            sample_id="dataset:sample.png",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=5,
+        )
+
+        self.assertEqual(first, second)
+        self.assertGreaterEqual(len(first), 1)
+        self.assertLessEqual(len(first), 5)
+        self.assertTrue(all(isinstance(variant, SFADCaptionVariant) for variant in first))
+        self.assertTrue(all(variant.caption.strip() for variant in first))
+        self.assertTrue(all("red fox style" in variant.caption.casefold() for variant in first))
+        self.assertEqual(len({variant.caption for variant in first}), len(first))
+        self.assertEqual(len({variant.variant_id for variant in first}), len(first))
+        self.assertTrue(first[0].is_original)
+
+    def test_duplicate_variants_collapse_and_original_is_the_nonempty_fallback(self):
+        policy = SFADPolicy(
+            protected_phrases=["red fox style"],
+            p_min=1.0,
+            p_max=1.0,
+            full_strength_steps=1,
+        )
+        variants = build_sfad_caption_variants(
+            "red fox style portrait",
+            sample_id="sample",
+            policy=policy,
+            statistics=self.statistics,
+            variant_count=20,
+        )
+
+        self.assertEqual([variant.caption for variant in variants], ["red fox style portrait", "red fox style"])
+
+    def test_selection_is_resume_and_rank_stable_for_epoch_and_global_step(self):
+        variants = build_sfad_caption_variants(
+            "red fox style blonde portrait jewelry",
+            sample_id="sample",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=6,
+        )
+
+        first = select_sfad_caption_variant(
+            variants,
+            seed=123,
+            sample_id="sample",
+            epoch=4,
+            global_step=91,
+            effective_strength=1.0,
+        )
+        resumed = select_sfad_caption_variant(
+            tuple(variants),
+            seed=123,
+            sample_id="sample",
+            epoch=4,
+            global_step=91,
+            effective_strength=1.0,
+        )
+        warmup = select_sfad_caption_variant(
+            variants,
+            seed=123,
+            sample_id="sample",
+            epoch=4,
+            global_step=91,
+            effective_strength=0.0,
+        )
+
+        self.assertEqual(first, resumed)
+        self.assertEqual(warmup, variants[0])
+
+    def test_variant_cache_key_is_versioned_and_does_not_replace_base_identity(self):
+        key = sfad_variant_cache_key("dataset:sample.png", "abc123")
+
+        self.assertEqual(key, "dataset:sample.png::sfad-v1::abc123")
+
+    def test_variant_identity_includes_tokenizer_and_encoder_identity(self):
+        encoder_a = SimpleNamespace(config=SimpleNamespace(_name_or_path="org/encoder-a", _commit_hash="rev-a"))
+        encoder_b = SimpleNamespace(config=SimpleNamespace(_name_or_path="org/encoder-b", _commit_hash="rev-b"))
+        tokenizer = SimpleNamespace(name_or_path="org/tokenizer", init_kwargs={"revision": "stable"})
+        fingerprint_a = text_embedding_cache_fingerprint(None, [encoder_a], [tokenizer])
+        fingerprint_b = text_embedding_cache_fingerprint(None, [encoder_b], [tokenizer])
+
+        first = build_sfad_caption_variants(
+            "red fox style portrait",
+            sample_id="sample",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=3,
+            encoder_fingerprint=fingerprint_a,
+        )
+        second = build_sfad_caption_variants(
+            "red fox style portrait",
+            sample_id="sample",
+            policy=self.policy,
+            statistics=self.statistics,
+            variant_count=3,
+            encoder_fingerprint=fingerprint_b,
+        )
+
+        self.assertNotEqual(fingerprint_a, fingerprint_b)
+        self.assertNotEqual([variant.variant_id for variant in first], [variant.variant_id for variant in second])
 
 
 if __name__ == "__main__":

@@ -9,12 +9,14 @@ import torch
 from PIL import Image
 
 import tests.test_stubs  # noqa: F401
+from simpletuner.helpers.models.common import TextEmbedCacheKey
 from simpletuner.helpers.training.collate import (
     collate_fn,
     compute_latents,
     compute_prompt_embeddings,
     compute_single_embedding,
     describe_missing_conditioning_pairs,
+    select_sfad_caption_for_example,
 )
 from simpletuner.helpers.training.state_tracker import StateTracker
 
@@ -28,6 +30,7 @@ class _StubModel:
         requires_conditioning_dataset: bool = False,
         requires_text_embed_image_context: bool = False,
         uses_text_embeddings_cache: bool = True,
+        text_embed_cache_key: TextEmbedCacheKey = TextEmbedCacheKey.CAPTION,
     ):
         self._requires_conditioning = requires_conditioning
         self._use_reference_embeds = use_reference_embeds
@@ -35,6 +38,7 @@ class _StubModel:
         self._requires_conditioning_dataset = requires_conditioning_dataset
         self._requires_text_embed_context = requires_text_embed_image_context
         self._uses_text_embeddings_cache = uses_text_embeddings_cache
+        self._text_embed_cache_key = text_embed_cache_key
 
     def requires_conditioning_image_embeds(self):
         return self._requires_conditioning
@@ -59,6 +63,9 @@ class _StubModel:
 
     def uses_text_embeddings_cache(self):
         return self._uses_text_embeddings_cache
+
+    def text_embed_cache_key(self):
+        return self._text_embed_cache_key
 
 
 class _StubConditioningSample:
@@ -302,6 +309,195 @@ class CollateFunctionTests(unittest.TestCase):
 
         self.assertEqual(prompt_entry["key"], "dataset:sample.mp4")
         default_cache.compute_prompt_embeddings_with_model.assert_called_once_with(prompt_records=[prompt_entry])
+
+    def test_sfad_variant_selection_uses_only_precomputed_cache_identity(self):
+        variants = [
+            {"variant_id": "original", "caption": "trigger portrait", "is_original": True, "metrics": {}},
+            {
+                "variant_id": "dropped",
+                "caption": "trigger",
+                "is_original": False,
+                "metrics": {"sfad/dropped_tokens": 1.0},
+            },
+        ]
+        runtime = {
+            "enabled": True,
+            "seed": 9,
+            "policy": {
+                "version": 1,
+                "protected_phrases": ["trigger"],
+                "enabled": True,
+                "case_sensitive": False,
+                "p_min": 1.0,
+                "p_max": 1.0,
+                "alpha": 12.0,
+                "center": 0.6,
+                "warmup_steps": 0,
+                "full_strength_steps": 0,
+                "beta": 6.0,
+                "seed": 9,
+            },
+            "variants": {"backend-1:sample.png": variants},
+        }
+        example = {
+            "image_path": "/train/sample.png",
+            "data_backend_id": "backend-1",
+            "instance_prompt_text": "trigger portrait",
+        }
+
+        selected, selected_variant = select_sfad_caption_for_example(
+            example,
+            "trigger portrait",
+            runtime,
+            dataset_root="/train",
+            epoch=2,
+            global_step=11,
+        )
+
+        self.assertIn(selected, {"trigger portrait", "trigger"})
+        self.assertEqual(selected, selected_variant.caption)
+        self.assertIn(selected_variant.variant_id, {"original", "dropped"})
+
+    def test_collate_routes_to_precomputed_sfad_variant_key(self):
+        text_outputs = {"prompt_embeds": torch.zeros(1, 1)}
+        policy = {
+            "version": 1,
+            "protected_phrases": ["trigger"],
+            "enabled": True,
+            "case_sensitive": False,
+            "p_min": 1.0,
+            "p_max": 1.0,
+            "alpha": 12.0,
+            "center": 0.6,
+            "warmup_steps": 0,
+            "full_strength_steps": 0,
+            "beta": 6.0,
+            "seed": 9,
+        }
+        backend_dict = {
+            "text_embed_cache": SimpleNamespace(disabled=False),
+            "data_backend": _make_stub_data_backend(),
+            "config": {"instance_data_dir": "/train"},
+            "sfad_runtime": {
+                "enabled": True,
+                "seed": 9,
+                "policy": policy,
+                "variants": {
+                    "backend-1:sample.png": [
+                        {
+                            "variant_id": "original",
+                            "caption": "caption",
+                            "is_original": True,
+                            "metrics": {},
+                        },
+                        {
+                            "variant_id": "dropped",
+                            "caption": "trigger",
+                            "is_original": False,
+                            "metrics": {"sfad/dropped_tokens": 1.0},
+                        },
+                    ]
+                },
+            },
+        }
+        model = _StubModel(requires_conditioning=False)
+        patchers, _ = self._patch_state_tracker(
+            model=model,
+            data_backend=backend_dict,
+            text_outputs=text_outputs,
+            backend_lookup={"backend-1": backend_dict},
+        )
+
+        with ExitStack() as stack:
+            active_mocks = [stack.enter_context(patcher) for patcher in patchers]
+            stack.enter_context(patch.object(StateTracker, "get_epoch", return_value=3))
+            stack.enter_context(patch.object(StateTracker, "get_global_step", return_value=21))
+            result = collate_fn(self.base_batch)
+
+        request = active_mocks[9].call_args.args[0][0]
+        self.assertEqual(request["prompt"], "trigger")
+        self.assertEqual(request["key"], "trigger::sfad-v1::dropped")
+        self.assertEqual(request["metadata"]["sfad_variant_id"], "dropped")
+        self.assertEqual(result["sfad/selected_variants"], {"variant_1": 1})
+
+    def test_collate_path_key_matches_precomputed_sfad_variant_identity(self):
+        text_outputs = {"prompt_embeds": torch.zeros(1, 1)}
+        backend_dict = {
+            "text_embed_cache": SimpleNamespace(disabled=False),
+            "data_backend": _make_stub_data_backend(),
+            "config": {"instance_data_dir": "/train"},
+            "sfad_runtime": {
+                "enabled": True,
+                "seed": 1,
+                "policy": {
+                    "version": 1,
+                    "protected_phrases": ["trigger"],
+                    "enabled": True,
+                    "case_sensitive": False,
+                    "p_min": 1.0,
+                    "p_max": 1.0,
+                    "alpha": 12.0,
+                    "center": 0.6,
+                    "warmup_steps": 0,
+                    "full_strength_steps": 0,
+                    "beta": 6.0,
+                    "seed": 1,
+                },
+                "variants": {
+                    "backend-1:sample.png": [
+                        {
+                            "variant_id": "original",
+                            "caption": "caption",
+                            "is_original": True,
+                            "variant_index": 0,
+                            "metrics": {},
+                        },
+                        {
+                            "variant_id": "variant-id",
+                            "caption": "trigger",
+                            "is_original": False,
+                            "variant_index": 1,
+                            "metrics": {},
+                        },
+                    ]
+                },
+            },
+        }
+        model = _StubModel(
+            requires_conditioning=False,
+            text_embed_cache_key=TextEmbedCacheKey.DATASET_AND_FILENAME,
+        )
+        patchers, _ = self._patch_state_tracker(
+            model=model,
+            data_backend=backend_dict,
+            text_outputs=text_outputs,
+            backend_lookup={"backend-1": backend_dict},
+        )
+
+        with ExitStack() as stack:
+            active_mocks = [stack.enter_context(patcher) for patcher in patchers]
+            stack.enter_context(patch.object(StateTracker, "get_epoch", return_value=1))
+            stack.enter_context(patch.object(StateTracker, "get_global_step", return_value=1))
+            collate_fn(self.base_batch)
+
+        request = active_mocks[9].call_args.args[0][0]
+        self.assertEqual(request["key"], "backend-1:sample.png::sfad-v1::variant-id")
+
+    def test_precomputed_sfad_embedding_load_does_not_require_text_encoders(self):
+        cache = MagicMock()
+        cache._requires_path_based_keys = True
+        cache.text_encoders = None
+        cache.compute_prompt_embeddings_with_model.return_value = {"prompt_embeds": torch.ones(1, 1, 1)}
+        prompt_entry = {
+            "prompt": "trigger",
+            "key": "backend-1:sample.png::sfad-v1::dropped",
+            "metadata": {"sfad_variant_id": "dropped"},
+        }
+
+        output = compute_single_embedding(prompt_entry, cache, _StubModel())
+
+        self.assertTrue(torch.equal(output["prompt_embeds"], torch.ones(1, 1, 1)))
+        cache.compute_prompt_embeddings_with_model.assert_called_once_with(prompt_records=[prompt_entry])
 
     def test_collate_fn_stacks_conditioning_image_embeds(self):
         conditioning_tensor = torch.ones(2, 4)

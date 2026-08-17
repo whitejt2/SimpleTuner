@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 SFAD_POLICY_VERSION = 1
 SFAD_STATISTICS_SCHEMA_VERSION = 1
+MAX_SFAD_VARIANTS = 64
 
 
 class SFADStatisticsCorruptionError(RuntimeError):
@@ -168,6 +169,146 @@ def caption_records_fingerprint(records: Iterable[tuple[str, str]]) -> str:
     return digest.hexdigest()
 
 
+def sfad_sample_identity(data_backend_id: str, dataset_relative_path: str) -> str:
+    return f"{data_backend_id}:{str(dataset_relative_path).replace('\\\\', '/')}"
+
+
+def _component_cache_identity(component: Any) -> dict[str, Any]:
+    if component is None:
+        return {"class": None}
+    identity = {"class": f"{type(component).__module__}.{type(component).__qualname__}"}
+    for source in (component, getattr(component, "config", None)):
+        if source is None:
+            continue
+        for name in ("name_or_path", "_name_or_path", "revision", "_commit_hash"):
+            value = getattr(source, name, None)
+            if isinstance(value, (str, int, float, bool)) and value not in (None, ""):
+                identity[name] = value
+    init_kwargs = getattr(component, "init_kwargs", None)
+    if isinstance(init_kwargs, Mapping):
+        for name in ("name_or_path", "revision", "_commit_hash"):
+            value = init_kwargs.get(name)
+            if isinstance(value, (str, int, float, bool)) and value not in (None, ""):
+                identity[f"init_{name}"] = value
+    return identity
+
+
+def text_embedding_cache_fingerprint(model: Any, text_encoders: Iterable[Any], tokenizers: Iterable[Any]) -> str:
+    model_identity = _component_cache_identity(model)
+    model_config = getattr(model, "config", None)
+    if model_config is not None:
+        for name in (
+            "model_family",
+            "pretrained_model_name_or_path",
+            "pretrained_qwen_model_name_or_path",
+            "revision",
+        ):
+            value = getattr(model_config, name, None)
+            if isinstance(value, (str, int, float, bool)) and value not in (None, ""):
+                model_identity[name] = value
+    return _canonical_hash(
+        {
+            "model": model_identity,
+            "text_encoders": [_component_cache_identity(value) for value in text_encoders or ()],
+            "tokenizers": [_component_cache_identity(value) for value in tokenizers or ()],
+        }
+    )
+
+
+def _parse_protected_phrases(value: Any) -> tuple[str, ...]:
+    if value in (None, ""):
+        return ()
+    if isinstance(value, str):
+        values = value.replace(";", "\n").replace(",", "\n").splitlines()
+    elif isinstance(value, Iterable):
+        values = value
+    else:
+        values = (value,)
+    return tuple(str(item).strip() for item in values if str(item).strip())
+
+
+@dataclass(frozen=True, slots=True)
+class SFADRuntimeConfig:
+    enabled: bool = False
+    protected_phrases: tuple[str, ...] = ()
+    case_sensitive: bool = False
+    p_min: float = 0.0
+    p_max: float = 0.35
+    alpha: float = 12.0
+    center: float = 0.6
+    warmup_steps: int = 0
+    full_strength_steps: int = 250
+    beta: float = 6.0
+    variant_count: int = 4
+    seed: int = 0
+    max_tokens: int = 4096
+    max_pairs: int = 65536
+
+    @staticmethod
+    def _boolean(value: Any) -> bool:
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in {"true", "1", "yes", "on"}:
+                return True
+            if normalized in {"false", "0", "no", "off", ""}:
+                return False
+        return bool(value)
+
+    @staticmethod
+    def _source_value(args: Any, backend: Mapping[str, Any], names: tuple[str, ...], default: Any) -> Any:
+        for name in names:
+            if name in backend and backend[name] is not None:
+                return backend[name]
+        if isinstance(args, Mapping):
+            for name in names:
+                if name in args and args[name] is not None:
+                    return args[name]
+        else:
+            values = vars(args) if args is not None and hasattr(args, "__dict__") else {}
+            for name in names:
+                if name in values and values[name] is not None:
+                    return values[name]
+        return default
+
+    @classmethod
+    def from_sources(cls, args: Any, backend: Optional[Mapping[str, Any]] = None) -> "SFADRuntimeConfig":
+        source = dict(backend or {})
+        value = lambda names, default: cls._source_value(args, source, names, default)
+        return cls(
+            enabled=cls._boolean(value(("sfad_caption_dropout_enabled",), False)),
+            protected_phrases=_parse_protected_phrases(
+                value(("sfad_protected_phrases", "sfad_trigger_tokens"), ())
+            ),
+            case_sensitive=cls._boolean(value(("sfad_case_sensitive",), False)),
+            p_min=float(value(("sfad_p_min",), 0.0)),
+            p_max=float(value(("sfad_p_max",), 0.35)),
+            alpha=float(value(("sfad_alpha",), 12.0)),
+            center=float(value(("sfad_center",), 0.6)),
+            warmup_steps=int(value(("sfad_warmup_steps",), 0)),
+            full_strength_steps=int(value(("sfad_full_strength_steps",), 250)),
+            beta=float(value(("sfad_beta",), 6.0)),
+            variant_count=int(value(("sfad_variant_count", "sfad_cache_variant_count"), 4)),
+            seed=int(value(("sfad_seed", "sfad_cache_seed"), 0)),
+            max_tokens=int(value(("sfad_max_tokens",), 4096)),
+            max_pairs=int(value(("sfad_max_pairs",), 65536)),
+        )
+
+    def policy(self) -> "SFADPolicy":
+        return SFADPolicy(
+            enabled=self.enabled,
+            protected_phrases=self.protected_phrases,
+            case_sensitive=self.case_sensitive,
+            p_min=self.p_min,
+            p_max=self.p_max,
+            alpha=self.alpha,
+            center=self.center,
+            warmup_steps=self.warmup_steps,
+            full_strength_steps=self.full_strength_steps,
+            beta=self.beta,
+            seed=self.seed,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SFADStatisticsSpec:
     """All inputs that determine a reusable sFAD statistics artifact."""
@@ -315,6 +456,9 @@ class _BoundedCounter:
 
     def _push(self, key: Any) -> None:
         heapq.heappush(self._heap, (self.counts[key], self._sort_key(key), key))
+        if self.limit and len(self._heap) > self.limit * 2:
+            self._heap = [(count, self._sort_key(item), item) for item, count in self.counts.items()]
+            heapq.heapify(self._heap)
 
     def _minimum(self) -> tuple[Any, int]:
         while self._heap:
@@ -768,11 +912,202 @@ class SFADPolicy:
         return _canonical_hash(self.to_dict())
 
 
+@dataclass(frozen=True, slots=True)
+class SFADCaptionVariant:
+    """A stable, precomputable caption variant and its diagnostic metadata."""
+
+    variant_id: str
+    caption: str
+    is_original: bool
+    variant_index: int
+    metrics: Mapping[str, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "variant_id": self.variant_id,
+            "caption": self.caption,
+            "is_original": self.is_original,
+            "variant_index": self.variant_index,
+            "metrics": {str(key): float(value) for key, value in sorted(self.metrics.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "SFADCaptionVariant":
+        if not isinstance(payload, Mapping):
+            raise TypeError("sFAD caption variant payload must be a mapping")
+        variant_id = payload.get("variant_id")
+        caption = payload.get("caption")
+        if not isinstance(variant_id, str) or not variant_id:
+            raise ValueError("sFAD caption variant requires a stable variant_id")
+        if not isinstance(caption, str):
+            raise ValueError("sFAD caption variant requires caption text")
+        try:
+            metrics = {str(key): float(value) for key, value in dict(payload.get("metrics") or {}).items()}
+        except (TypeError, ValueError) as error:
+            raise ValueError("sFAD caption variant metrics must be numeric") from error
+        variant_index = payload.get("variant_index", 0 if payload.get("is_original", False) else 1)
+        if isinstance(variant_index, bool) or not isinstance(variant_index, int) or variant_index < 0:
+            raise ValueError("sFAD caption variant index must be a non-negative integer")
+        return cls(
+            variant_id=variant_id,
+            caption=caption,
+            is_original=bool(payload.get("is_original", False)),
+            variant_index=variant_index,
+            metrics=metrics,
+        )
+
+
+def _variant_id(
+    *,
+    caption: str,
+    sample_id: str,
+    policy_fingerprint: str,
+    statistics_fingerprint: str,
+    encoder_fingerprint: str,
+    ordinal: int,
+) -> str:
+    return _canonical_hash(
+        {
+            "version": SFAD_POLICY_VERSION,
+            "caption": caption,
+            "sample_id": sample_id,
+            "policy": policy_fingerprint,
+            "statistics": statistics_fingerprint,
+            "encoder": encoder_fingerprint,
+            "ordinal": ordinal,
+        }
+    )[:24]
+
+
+def build_sfad_caption_variants(
+    caption: str,
+    *,
+    sample_id: str,
+    policy: SFADPolicy,
+    statistics: CaptionStatistics,
+    variant_count: int,
+    encoder_fingerprint: str = "",
+) -> tuple[SFADCaptionVariant, ...]:
+    """Materialize at most ``variant_count`` unique full-strength variants, including the original."""
+    if (
+        isinstance(variant_count, bool)
+        or not isinstance(variant_count, int)
+        or variant_count <= 0
+        or variant_count > MAX_SFAD_VARIANTS
+    ):
+        raise ValueError(f"sFAD variant_count must be between 1 and {MAX_SFAD_VARIANTS}")
+    caption = str(caption or "")
+    sample_id = str(sample_id)
+    policy_fingerprint = policy.fingerprint()
+    statistics_fingerprint = statistics.fingerprint()
+    original_metrics = {
+        "sfad/dropped_tokens": 0.0,
+        "sfad/protected_phrase_hits": float(len(policy.matcher.find_matches(caption))),
+        "sfad/output_tokens": float(len(_caption_tokens(caption, case_sensitive=policy.case_sensitive))),
+        "sfad/effective_strength": 0.0,
+        "sfad/skipped_captions": 0.0,
+    }
+    variants = [
+        SFADCaptionVariant(
+            variant_id=_variant_id(
+                caption=caption,
+                sample_id=sample_id,
+                policy_fingerprint=policy_fingerprint,
+                statistics_fingerprint=statistics_fingerprint,
+                encoder_fingerprint=str(encoder_fingerprint),
+                ordinal=0,
+            ),
+            caption=caption,
+            is_original=True,
+            variant_index=0,
+            metrics=original_metrics,
+        )
+    ]
+    seen = {caption}
+    full_strength_step = max(policy.full_strength_steps, policy.warmup_steps, 1)
+    # More attempts than slots allow stochastic duplicates to collapse without making work unbounded.
+    for attempt in range(1, variant_count * 8 + 1):
+        if len(variants) >= variant_count:
+            break
+        result = policy.apply(
+            caption,
+            statistics,
+            sample_id=f"{sample_id}\0sfad-variant-{attempt}",
+            step=full_strength_step,
+        )
+        if not result.caption.strip() or result.caption in seen:
+            continue
+        seen.add(result.caption)
+        variants.append(
+            SFADCaptionVariant(
+                variant_id=_variant_id(
+                    caption=result.caption,
+                    sample_id=sample_id,
+                    policy_fingerprint=policy_fingerprint,
+                    statistics_fingerprint=statistics_fingerprint,
+                    encoder_fingerprint=str(encoder_fingerprint),
+                    ordinal=attempt,
+                ),
+                caption=result.caption,
+                is_original=False,
+                variant_index=len(variants),
+                metrics=result.metrics(),
+            )
+        )
+    return tuple(variants)
+
+
+def select_sfad_caption_variant(
+    variants: Iterable[SFADCaptionVariant | Mapping[str, Any]],
+    *,
+    seed: int,
+    sample_id: str,
+    epoch: int,
+    global_step: int,
+    effective_strength: float,
+) -> SFADCaptionVariant:
+    """Select a cached variant reproducibly across ranks and exact resume."""
+    normalized = tuple(
+        value if isinstance(value, SFADCaptionVariant) else SFADCaptionVariant.from_dict(value) for value in variants
+    )
+    if not normalized:
+        raise ValueError("sFAD variant selection requires at least one cached variant")
+    original = next((value for value in normalized if value.is_original), normalized[0])
+    alternatives = tuple(value for value in normalized if value is not original and not value.is_original)
+    strength = float(effective_strength)
+    if not math.isfinite(strength) or strength < 0.0 or strength > 1.0:
+        raise ValueError("sFAD effective_strength must be between 0 and 1")
+    if strength <= 0.0 or not alternatives:
+        return original
+    payload = f"{SFAD_POLICY_VERSION}\0{int(seed)}\0{sample_id}\0{int(epoch)}\0{int(global_step)}"
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    gate = int.from_bytes(digest[:8], "big") / float(2**64)
+    if gate >= strength:
+        return original
+    index = int.from_bytes(digest[8:16], "big") % len(alternatives)
+    return alternatives[index]
+
+
+def sfad_variant_cache_key(base_key: str, variant_id: str) -> str:
+    if not variant_id:
+        raise ValueError("sFAD variant cache key requires a variant_id")
+    return f"{base_key}::sfad-v{SFAD_POLICY_VERSION}::{variant_id}"
+
+
 __all__ = [
     "SFAD_POLICY_VERSION",
+    "SFADCaptionVariant",
+    "MAX_SFAD_VARIANTS",
+    "SFADRuntimeConfig",
     "CaptionStatistics",
     "ProtectedPhraseMatch",
     "ProtectedPhraseMatcher",
     "SFADPolicy",
     "SFADResult",
+    "build_sfad_caption_variants",
+    "caption_records_fingerprint",
+    "select_sfad_caption_variant",
+    "sfad_sample_identity",
+    "sfad_variant_cache_key",
+    "text_embedding_cache_fingerprint",
 ]

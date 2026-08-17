@@ -12,6 +12,12 @@ from PIL import Image
 from simpletuner.helpers.image_manipulation.training_sample import TrainingSample
 from simpletuner.helpers.models.common import TextEmbedCacheKey
 from simpletuner.helpers.training.multi_process import _get_rank, rank_info
+from simpletuner.helpers.training.sfad import (
+    SFADCaptionVariant,
+    SFADPolicy,
+    select_sfad_caption_variant,
+    sfad_variant_cache_key,
+)
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.utils.pathing import normalize_data_path
 
@@ -367,6 +373,45 @@ def compute_single_embedding(prompt_entry, text_embed_cache, model=None):
         else:
             logger.debug(f"Value type: {type(val)}")
     return text_encoder_output
+
+
+def select_sfad_caption_for_example(
+    example,
+    caption: str,
+    runtime,
+    *,
+    dataset_root: str | None,
+    epoch: int,
+    global_step: int,
+) -> tuple[str, SFADCaptionVariant | None]:
+    """Resolve a precomputed sFAD caption without requiring a live text encoder."""
+    if not runtime or not runtime.get("enabled"):
+        return caption, None
+    backend_id = example.get("data_backend_id")
+    image_path = example.get("image_path")
+    if not backend_id or not image_path:
+        return caption, None
+    relative_path = normalize_data_path(image_path, dataset_root)
+    sample_id = f"{backend_id}:{relative_path}"
+    payloads = runtime.get("variants", {}).get(sample_id)
+    if not payloads:
+        return caption, None
+    variants = tuple(
+        value if isinstance(value, SFADCaptionVariant) else SFADCaptionVariant.from_dict(value) for value in payloads
+    )
+    original = next((value for value in variants if value.is_original), variants[0])
+    if original.caption != caption:
+        return caption, None
+    policy = SFADPolicy.from_dict(runtime["policy"])
+    selected = select_sfad_caption_variant(
+        variants,
+        seed=int(runtime.get("seed", policy.seed)),
+        sample_id=sample_id,
+        epoch=int(epoch),
+        global_step=int(global_step),
+        effective_strength=policy.strength(max(0, int(global_step))),
+    )
+    return selected.caption, selected
 
 
 def compute_prompt_embeddings(prompt_entries, text_embed_cache, model):
@@ -1056,6 +1101,30 @@ def collate_fn(batch):
         # Use training captions (default behavior)
         captions = [example["instance_prompt_text"] for example in examples]
         debug_log(f"Pull cached text embeds. Using training set captions: {captions}")
+    sfad_runtime = data_backend.get("sfad_runtime")
+    sfad_selected_variants: list[SFADCaptionVariant | None] = [None] * len(captions)
+    sfad_variant_distribution: Counter[str] = Counter()
+    sfad_metrics: Counter[str] = Counter()
+    if sfad_runtime and sfad_runtime.get("enabled"):
+        current_epoch = int(StateTracker.get_epoch() or 0)
+        current_step = int(StateTracker.get_global_step() or 0)
+        sfad_policy = SFADPolicy.from_dict(sfad_runtime["policy"])
+        for index, (example, caption) in enumerate(zip(examples, captions)):
+            selected_caption, selected_variant = select_sfad_caption_for_example(
+                example,
+                caption,
+                sfad_runtime,
+                dataset_root=training_data_root,
+                epoch=current_epoch,
+                global_step=current_step,
+            )
+            if selected_variant is None:
+                continue
+            captions[index] = selected_caption
+            sfad_selected_variants[index] = selected_variant
+            sfad_variant_distribution[f"variant_{selected_variant.variant_index}"] += 1
+            sfad_metrics.update(selected_variant.metrics)
+            sfad_metrics["sfad/effective_strength"] = sfad_policy.strength(current_step)
     text_embed_cache = None
     if uses_text_embeddings_cache:
         if has_conditioning_captions and is_random_mode and conditioning_backends:
@@ -1104,6 +1173,9 @@ def collate_fn(batch):
                 return prompt_metadata
 
             metadata = _build_prompt_metadata(caption)
+            selected_variant = sfad_selected_variants[idx]
+            if selected_variant is not None:
+                metadata["sfad_variant_id"] = selected_variant.variant_id
             # Only include conditioning pixels for text embedding when using a single
             # conditioning image. With multiple backends in combined mode, skip image
             # context in embeddings and rely solely on latent references.
@@ -1121,6 +1193,8 @@ def collate_fn(batch):
                 default_key = normalize_data_path(example_path, None)
             else:
                 default_key = caption
+            if selected_variant is not None and not selected_variant.is_original:
+                default_key = sfad_variant_cache_key(default_key, selected_variant.variant_id)
             key_value = default_key
             key_builder = getattr(model, "text_embed_cache_key_value", None)
             if callable(key_builder):
@@ -1358,4 +1432,6 @@ def collate_fn(batch):
         "s2v_audio_backend_ids": s2v_audio_backend_ids if any(s2v_audio_backend_ids) else None,
         "grounding_batch": grounding_batch,
         "slider_strength": batch.get("slider_strength"),
+        "sfad/selected_variants": dict(sfad_variant_distribution),
+        "sfad/metrics": dict(sfad_metrics),
     }

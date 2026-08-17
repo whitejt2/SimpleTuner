@@ -140,6 +140,17 @@ from simpletuner.helpers.training.default_settings import default, latest_config
 from simpletuner.helpers.training.exceptions import MultiDatasetExhausted
 from simpletuner.helpers.training.multi_process import _get_rank as get_rank
 from simpletuner.helpers.training.multi_process import rank_info, should_log
+from simpletuner.helpers.training.sfad import (
+    MAX_SFAD_VARIANTS,
+    SFADRuntimeConfig,
+    SFADStatisticsBuilder,
+    SFADStatisticsSpec,
+    build_sfad_caption_variants,
+    caption_records_fingerprint,
+    sfad_sample_identity,
+    sfad_variant_cache_key,
+    text_embedding_cache_fingerprint,
+)
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.utils.pathing import normalize_data_path
 
@@ -3655,6 +3666,132 @@ class FactoryRegistry:
             persistent_workers=False,
         )
 
+    def _prepare_sfad_runtime(
+        self,
+        backend: Dict[str, Any],
+        init_backend: Dict[str, Any],
+        captions: Iterable[str],
+        caption_image_paths: Iterable[str],
+    ) -> Optional[Dict[str, Any]]:
+        merged_config = {**(init_backend.get("config") or {}), **(backend or {})}
+        config = SFADRuntimeConfig.from_sources(self.args, merged_config)
+        if not config.enabled:
+            init_backend.pop("sfad_runtime", None)
+            return None
+        if not config.protected_phrases:
+            raise ValueError("sFAD caption dropout requires at least one protected phrase.")
+        if config.variant_count <= 0 or config.variant_count > MAX_SFAD_VARIANTS:
+            raise ValueError(f"sFAD caption dropout requires sfad_variant_count between 1 and {MAX_SFAD_VARIANTS}.")
+        ordinary_dropout = merged_config.get(
+            "caption_dropout_probability", getattr(self.args, "caption_dropout_probability", 0.0)
+        )
+        if ordinary_dropout is not None and float(ordinary_dropout) > 0.0:
+            raise ValueError(
+                "sFAD caption dropout cannot be combined with caption_dropout_probability; set ordinary caption "
+                "dropout to 0 for this dataset."
+            )
+
+        dataset_id = init_backend["id"]
+        dataset_root = init_backend.get("instance_data_dir")
+        records = tuple(
+            (
+                sfad_sample_identity(dataset_id, normalize_data_path(str(image_path), dataset_root)),
+                str(caption or ""),
+            )
+            for caption, image_path in zip(captions, caption_image_paths)
+        )
+        manifest_fingerprint = None
+        data_backend = init_backend.get("data_backend")
+        if getattr(data_backend, "streaming", False) is True and callable(
+            getattr(data_backend, "get_streaming_manifest", None)
+        ):
+            manifest = data_backend.get_streaming_manifest()
+            manifest_fingerprint = getattr(manifest, "manifest_checksum", None) or getattr(
+                manifest, "spec_fingerprint", None
+            )
+        spec = SFADStatisticsSpec(
+            dataset_fingerprint=caption_records_fingerprint(records),
+            protected_phrases=config.protected_phrases,
+            case_sensitive=config.case_sensitive,
+            max_tokens=config.max_tokens,
+            max_pairs=config.max_pairs,
+            streaming_manifest_fingerprint=manifest_fingerprint,
+        )
+        output_dir = Path(getattr(self.args, "output_dir"))
+        destination = output_dir / "cache" / "sfad" / f"{dataset_id}-{spec.fingerprint()}.json"
+
+        def heartbeat(event):
+            info_log(
+                f"(id={dataset_id}) sFAD statistics pass {event.get('pass')} processed "
+                f"{event.get('processed', 0)} records."
+            )
+
+        builder = SFADStatisticsBuilder(lambda: iter(records), heartbeat=heartbeat)
+        if self.accelerator is not None and hasattr(self.accelerator, "is_main_process"):
+            artifact = builder.build_distributed(destination, spec, accelerator=self.accelerator)
+        else:
+            artifact = builder.build_or_load(destination, spec)
+        policy = config.policy()
+        encoder_fingerprint = text_embedding_cache_fingerprint(
+            self.model, getattr(self, "text_encoders", ()), getattr(self, "tokenizers", ())
+        )
+        variants = {
+            sample_id: [
+                variant.to_dict()
+                for variant in build_sfad_caption_variants(
+                    caption,
+                    sample_id=sample_id,
+                    policy=policy,
+                    statistics=artifact.statistics,
+                    variant_count=config.variant_count,
+                    encoder_fingerprint=encoder_fingerprint,
+                )
+            ]
+            for sample_id, caption in records
+        }
+        runtime = {
+            "enabled": True,
+            "seed": config.seed,
+            "policy": policy.to_dict(),
+            "statistics_fingerprint": artifact.statistics.fingerprint(),
+            "spec_fingerprint": spec.fingerprint(),
+            "encoder_fingerprint": encoder_fingerprint,
+            "variants": variants,
+        }
+        init_backend["sfad_runtime"] = runtime
+        info_log(
+            f"(id={dataset_id}) Prepared {sum(len(value) for value in variants.values())} bounded sFAD "
+            f"caption variants for {len(records)} samples."
+        )
+        return runtime
+
+    def _append_sfad_prompt_records(
+        self,
+        prompt_records: List[Dict[str, Any]],
+        runtime: Optional[Dict[str, Any]],
+        *,
+        sample_id: str,
+        key_type: TextEmbedCacheKey,
+        original_key: str,
+        metadata: Dict[str, Any],
+    ) -> None:
+        if not runtime:
+            return
+        payloads = runtime.get("variants", {}).get(sample_id, ())
+        key_builder = getattr(self.model, "text_embed_cache_key_value", None)
+        for payload in payloads:
+            if payload.get("is_original"):
+                continue
+            variant_caption = payload["caption"]
+            variant_metadata = dict(metadata)
+            variant_metadata["prompt"] = variant_caption
+            variant_metadata["sfad_variant_id"] = payload["variant_id"]
+            variant_base_key = variant_caption if key_type is TextEmbedCacheKey.CAPTION else original_key
+            key_value = sfad_variant_cache_key(variant_base_key, payload["variant_id"])
+            if callable(key_builder):
+                key_value = key_builder(prompt=variant_caption, default_key=key_value, metadata=variant_metadata)
+            prompt_records.append({"prompt": variant_caption, "key": key_value, "metadata": variant_metadata})
+
     def _process_text_embeddings(
         self, backend: Dict[str, Any], init_backend: Dict[str, Any], conditioning_type: Optional[str]
     ) -> None:
@@ -3742,6 +3879,7 @@ class FactoryRegistry:
             key_type = self.model.text_embed_cache_key()
             dataset_id = init_backend["id"]
             dataset_root = init_backend.get("instance_data_dir")
+            sfad_runtime = self._prepare_sfad_runtime(backend, init_backend, captions, caption_image_paths)
             for caption, image_path in zip(captions, caption_image_paths):
                 image_path_str = str(image_path)
                 normalized_identifier = normalize_data_path(image_path_str, dataset_root)
@@ -3763,15 +3901,25 @@ class FactoryRegistry:
                         )
                     )
                 if key_type is TextEmbedCacheKey.DATASET_AND_FILENAME:
-                    key_value = f"{dataset_id}:{normalized_identifier}"
+                    default_key = f"{dataset_id}:{normalized_identifier}"
                 elif key_type is TextEmbedCacheKey.FILENAME:
-                    key_value = normalize_data_path(image_path_str, None)
+                    default_key = normalize_data_path(image_path_str, None)
                 else:
-                    key_value = caption
+                    default_key = caption
+                key_value = default_key
                 key_builder = getattr(self.model, "text_embed_cache_key_value", None)
                 if callable(key_builder):
                     key_value = key_builder(prompt=caption, default_key=key_value, metadata=metadata)
                 prompt_records.append({"prompt": caption, "key": key_value, "metadata": metadata})
+                sample_id = sfad_sample_identity(dataset_id, normalized_identifier)
+                self._append_sfad_prompt_records(
+                    prompt_records,
+                    sfad_runtime,
+                    sample_id=sample_id,
+                    key_type=key_type,
+                    original_key=default_key,
+                    metadata=metadata,
+                )
                 self._append_image_context_dropout_prompt_record(prompt_records, key_value, metadata)
 
             # Add entity label records for images with grounding annotations
@@ -3887,6 +4035,7 @@ class FactoryRegistry:
             prompt_records = []
             key_type = self.model.text_embed_cache_key()
             dataset_root = init_backend.get("instance_data_dir")
+            sfad_runtime = self._prepare_sfad_runtime(backend, init_backend, captions, caption_image_paths)
 
             for caption, image_path in zip(captions, caption_image_paths):
                 image_path_str = str(image_path)
@@ -3925,15 +4074,25 @@ class FactoryRegistry:
                     )
 
                 if key_type is TextEmbedCacheKey.DATASET_AND_FILENAME:
-                    key_value = f"{dataset_id}:{normalized_identifier}"
+                    default_key = f"{dataset_id}:{normalized_identifier}"
                 elif key_type is TextEmbedCacheKey.FILENAME:
-                    key_value = normalize_data_path(image_path_str, None)
+                    default_key = normalize_data_path(image_path_str, None)
                 else:
-                    key_value = caption
+                    default_key = caption
+                key_value = default_key
                 key_builder = getattr(self.model, "text_embed_cache_key_value", None)
                 if callable(key_builder):
                     key_value = key_builder(prompt=caption, default_key=key_value, metadata=metadata)
                 prompt_records.append({"prompt": caption, "key": key_value, "metadata": metadata})
+                sample_id = sfad_sample_identity(dataset_id, normalized_identifier)
+                self._append_sfad_prompt_records(
+                    prompt_records,
+                    sfad_runtime,
+                    sample_id=sample_id,
+                    key_type=key_type,
+                    original_key=default_key,
+                    metadata=metadata,
+                )
                 self._append_image_context_dropout_prompt_record(prompt_records, key_value, metadata)
 
             init_backend["text_embed_cache"].compute_embeddings_for_prompts(

@@ -375,6 +375,80 @@ class TestFactoryEdgeCases(unittest.TestCase):
         cache.compute_embeddings_for_prompts.assert_called_once()
         self.assertTrue(cache.compute_embeddings_for_prompts.call_args.kwargs["split_between_processes"])
 
+    def test_text_embed_precompute_materializes_sfad_variants_and_runtime_manifest(self):
+        from simpletuner.helpers.data_backend.factory import FactoryRegistry
+        from simpletuner.helpers.models.common import TextEmbedCacheKey
+
+        factory = FactoryRegistry.__new__(FactoryRegistry)
+        factory._uses_text_embeddings_cache = lambda: True
+        factory._append_image_context_dropout_prompt_record = lambda *_args, **_kwargs: None
+        factory.args = SimpleNamespace(
+            prepend_instance_prompt=False,
+            instance_prompt=None,
+            only_instance_prompt=False,
+            skip_file_discovery="",
+            output_dir=self.temp_dir,
+            caption_dropout_probability=0.0,
+            sfad_caption_dropout_enabled=True,
+            sfad_protected_phrases=["trigger phrase"],
+            sfad_p_min=1.0,
+            sfad_p_max=1.0,
+            sfad_alpha=12.0,
+            sfad_center=0.6,
+            sfad_warmup_steps=0,
+            sfad_full_strength_steps=0,
+            sfad_beta=6.0,
+            sfad_variant_count=4,
+            sfad_seed=17,
+            sfad_case_sensitive=False,
+            sfad_max_tokens=64,
+            sfad_max_pairs=64,
+        )
+        factory.accelerator = SimpleNamespace(
+            device="cpu",
+            is_main_process=True,
+            wait_for_everyone=lambda: None,
+        )
+        factory.text_encoders = []
+        factory.model = SimpleNamespace(
+            requires_text_embed_image_context=lambda: False,
+            text_embed_cache_key=lambda: TextEmbedCacheKey.DATASET_AND_FILENAME,
+        )
+        cache = MagicMock(text_cache_ondemand=False)
+        init_backend = {
+            "id": "image-dataset",
+            "config": {"caption_strategy": "textfile"},
+            "data_backend": SimpleNamespace(streaming=False),
+            "instance_data_dir": "dataset",
+            "metadata_backend": MagicMock(),
+            "text_embed_cache": cache,
+        }
+
+        with (
+            patch(
+                "simpletuner.helpers.data_backend.factory.PromptHandler.get_all_captions",
+                return_value=(["trigger phrase portrait landscape"], [], ["dataset/sample.png"]),
+            ),
+            patch("simpletuner.helpers.data_backend.factory.move_text_encoders"),
+            patch(
+                "simpletuner.helpers.data_backend.factory.StateTracker.get_args",
+                return_value=factory.args,
+            ),
+            patch("simpletuner.helpers.data_backend.factory.StateTracker.set_data_backend_config"),
+        ):
+            factory._process_text_embeddings({}, init_backend, None)
+
+        records = cache.compute_embeddings_for_prompts.call_args.args[0]
+        self.assertEqual(records[0]["prompt"], "trigger phrase portrait landscape")
+        self.assertIn("trigger phrase", {record["prompt"] for record in records[1:]})
+        self.assertTrue(all("::sfad-v1::" in record["key"] for record in records[1:]))
+        self.assertTrue(all(record["key"].startswith("image-dataset:") for record in records))
+        self.assertTrue(all(record["prompt"].strip() for record in records))
+        runtime = init_backend["sfad_runtime"]
+        self.assertTrue(runtime["enabled"])
+        self.assertEqual(len(runtime["variants"]), 1)
+        self.assertLessEqual(len(next(iter(runtime["variants"].values()))), 4)
+
     def test_deferred_text_embed_precompute_splits_full_dataset_records_between_processes(self):
         from simpletuner.helpers.data_backend.factory import FactoryRegistry
         from simpletuner.helpers.models.common import TextEmbedCacheKey

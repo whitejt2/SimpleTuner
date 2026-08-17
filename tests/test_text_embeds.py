@@ -165,6 +165,23 @@ class TextEmbeddingCacheKeyTests(unittest.TestCase):
         resolved = cache._resolve_cache_key_value(record)
         self.assertEqual(resolved, "custom-key")
 
+    def test_precomputed_sfad_variant_loads_after_text_encoders_are_released(self):
+        cache = _make_cache(TextEmbedCacheKey.DATASET_AND_FILENAME)
+        cache.text_encoders = None
+        expected = {"prompt_embeds": torch.ones(1, 2, 3)}
+        cache.load_from_cache = MagicMock(return_value=expected)
+        cache.model.unpack_text_embeddings_from_cache = lambda embeddings: embeddings
+        record = {
+            "prompt": "trigger phrase",
+            "key": "dataset:sample.png::sfad-v1::variant-id",
+            "metadata": {"sfad_variant_id": "variant-id"},
+        }
+
+        actual = cache.compute_prompt_embeddings_with_model(prompt_records=[record])
+
+        self.assertEqual(actual, expected)
+        cache.load_from_cache.assert_called_once_with(cache.hash_prompt_with_path(record))
+
     def test_resolve_key_value_raises_when_path_required(self):
         cache = _make_cache(TextEmbedCacheKey.DATASET_AND_FILENAME)
         record = {"prompt": "hello world"}
