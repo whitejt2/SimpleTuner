@@ -275,8 +275,10 @@ def _is_browser_available(browser: str = "chrome") -> bool:
     import shutil
 
     if browser == "chrome":
-        # Check for chromedriver
-        if not shutil.which("chromedriver") and not shutil.which("chromium-browser"):
+        # Selenium Manager can provision the driver when a supported Chrome or
+        # Chromium browser binary is installed.
+        chrome_binaries = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+        if not shutil.which("chromedriver") and not any(shutil.which(binary) for binary in chrome_binaries):
             return False
     elif browser == "firefox":
         if not shutil.which("geckodriver") and not shutil.which("firefox"):

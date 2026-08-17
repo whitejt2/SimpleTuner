@@ -24,6 +24,7 @@ class TrainerPage(BasePage):
         "advanced": "#tab-content #advanced-tab-content",
         "validation": "#tab-content #validation-tab-content",
         "datasets": "#tab-content #datasets-tab-content",
+        "projects": "#tab-content #projects-tab-content",
         "environments": "#tab-content #environments-tab-content",
         "ui_settings": "#tab-content #ui-settings-tab-content",
         "metrics": "#tab-content #metrics-tab-content",
@@ -40,6 +41,7 @@ class TrainerPage(BasePage):
     TRAINING_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='training']")
     ADVANCED_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='advanced']")
     DATASETS_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='datasets']")
+    PROJECTS_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='projects']")
     ENVIRONMENTS_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='environments']")
     METRICS_TAB = (By.CSS_SELECTOR, ".tab-btn[data-tab='metrics']")
 
@@ -1033,6 +1035,28 @@ class TrainerPage(BasePage):
         """Switch to Datasets tab."""
         self.click_element(*self.DATASETS_TAB)
         self.wait_for_tab("datasets")
+
+    def switch_to_projects_tab(self):
+        """Switch to the fork experimental Projects catalog."""
+        self.click_element(*self.PROJECTS_TAB)
+        self.wait_for_tab("projects")
+
+    def select_experimental_project(self, slug: str) -> None:
+        """Select a Projects card and wait for its single detail fragment."""
+        card = (By.CSS_SELECTOR, f'[data-project-card="true"][data-project-slug="{slug}"]')
+        self.click_element(*card)
+        self.wait_for_htmx()
+        self.wait.until(
+            EC.presence_of_element_located(
+                (By.CSS_SELECTOR, f'#experimental-project-detail [data-project-detail="true"][data-project-slug="{slug}"]')
+            )
+        )
+
+    def experimental_project_detail_count(self) -> int:
+        return len(self.driver.find_elements(By.CSS_SELECTOR, '#experimental-project-detail [data-project-detail="true"]'))
+
+    def open_experimental_project_configuration(self) -> None:
+        self.click_element(By.CSS_SELECTOR, '#experimental-project-detail [data-project-configure="true"]')
 
     def switch_to_environments_tab(self):
         """Switch to Environments tab."""

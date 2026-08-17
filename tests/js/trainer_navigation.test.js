@@ -12,7 +12,7 @@ const createMockTrainerStore = () => ({
     saving: false,
     loading: false,
     modelContext: {},
-    tabs: ['basic', 'model', 'datasets', 'training', 'validation', 'cloud'],
+    tabs: ['basic', 'model', 'datasets', 'projects', 'training', 'validation', 'cloud'],
 
     switchTab(tabName) {
         if (this.tabs.includes(tabName)) {
@@ -92,6 +92,12 @@ describe('Trainer Tab Navigation', () => {
             store.switchTab('training');
 
             expect(store.activeTab).toBe('training');
+        });
+
+        test('can switch to experimental Projects tab', () => {
+            store.switchTab('projects');
+
+            expect(store.activeTab).toBe('projects');
         });
 
         test('can switch to validation tab', () => {
@@ -229,6 +235,7 @@ describe('Tab Order Validation', () => {
             'basic',
             'model',
             'datasets',
+            'projects',
             'training',
             'validation',
             'cloud',

@@ -1603,6 +1603,39 @@ class TabNavigationTestCase(_TrainerPageMixin, WebUITestCase):
         self.for_each_browser("test_all_tabs_load", scenario)
 
 
+class ExperimentalProjectsFlowTestCase(_TrainerPageMixin, WebUITestCase):
+    """Exercise Projects card replacement and canonical configuration navigation."""
+
+    MAX_BROWSERS = 1
+
+    def test_projects_select_single_detail_and_follow_canonical_configure_link(self) -> None:
+        self.seed_defaults()
+
+        def scenario(driver, _browser):
+            trainer_page = self._trainer_page(driver)
+            trainer_page.navigate_to_trainer()
+            self.dismiss_onboarding(driver)
+
+            trainer_page.switch_to_projects_tab()
+            trainer_page.select_experimental_project("sapiens2-identity")
+            self.assertEqual(trainer_page.experimental_project_detail_count(), 1)
+
+            trainer_page.select_experimental_project("cradio-repa")
+            self.assertEqual(trainer_page.experimental_project_detail_count(), 1)
+            trainer_page.open_experimental_project_configuration()
+
+            WebDriverWait(driver, 10).until(lambda d: d.current_url.endswith("?field=crepa_enabled#training"))
+            trainer_page.wait_for_tab("training")
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, '[data-field-name="crepa_enabled"]'))
+            )
+
+        self.for_each_browser(
+            "test_projects_select_single_detail_and_follow_canonical_configure_link",
+            scenario,
+        )
+
+
 class ToastNotificationsTestCase(_TrainerPageMixin, WebUITestCase):
     """Test toast notification behavior."""
 
