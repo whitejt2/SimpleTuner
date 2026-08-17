@@ -201,6 +201,32 @@ class TemplateRenderingTests(unittest.TestCase):
         self.assertIn("window.promptLibrarySelector", rendered)
         self.assertIn("lib?.absolute_path", rendered)
 
+    def test_checkbox_group_renders_non_adjacent_selected_values(self):
+        rendered = self.render_field_htmx(
+            {
+                "id": "sapiens2_dense_anchor_tasks",
+                "name": "--sapiens2_dense_anchor_tasks",
+                "type": "multi_select",
+                "label": "Dense Anchor Tasks",
+                "value": ["pose", "pointmap"],
+                "options": [
+                    {"value": "pose", "label": "Pose"},
+                    {"value": "seg", "label": "Segmentation"},
+                    {"value": "normal", "label": "Normal"},
+                    {"value": "pointmap", "label": "Pointmap"},
+                    {"value": "matting", "label": "Matting"},
+                ],
+                "custom_component": "checkbox_group",
+            }
+        )
+
+        self.assertNotIn("<select", rendered)
+        self.assertEqual(5, rendered.count('type="checkbox"'))
+        self.assertRegex(rendered, r'value="pose"[\s\S]*?checked')
+        self.assertRegex(rendered, r'value="pointmap"[\s\S]*?checked')
+        self.assertNotRegex(rendered, r'value="seg"[^>]*checked')
+        self.assertLess(rendered.index('value="pose"'), rendered.index('value="pointmap"'))
+
     def test_form_tab_embeds_prompt_library_script_when_context_provided(self):
         rendered = self.render_form_tab(
             prompt_libraries=[

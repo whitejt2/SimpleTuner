@@ -397,6 +397,11 @@ class TestSapiens2DenseFields(unittest.TestCase):
                 self.assertIsNotNone(field)
                 self.assertEqual(default, field.default_value)
 
+    def test_dense_task_field_uses_checkbox_group_component(self):
+        field = self.registry.get_field("sapiens2_dense_anchor_tasks")
+
+        self.assertEqual("checkbox_group", field.custom_component)
+
     def test_task_assets_are_exact_pinned_1b_fields(self):
         from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS
 

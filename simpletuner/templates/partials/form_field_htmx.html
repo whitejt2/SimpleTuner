@@ -809,6 +809,37 @@
         }
         </script>
 
+    {% elif custom_component == 'checkbox_group' %}
+        <div class="checkbox-group d-flex flex-wrap gap-3"
+             id="{{ field_id }}"
+             role="group"
+             aria-labelledby="{{ field_id }}__title">
+            {% for option in field.options %}
+                {% set option_value = option.value if option is mapping else option %}
+                {% set option_label = option.label if option is mapping else option %}
+                <div class="form-check mb-0">
+                    <input type="checkbox"
+                           class="form-check-input"
+                           id="{{ field_id }}__{{ option_value }}"
+                           name="{{ field_name }}"
+                           value="{{ option_value }}"
+                           {% if option_value in field_value %}checked{% endif %}
+                           {% if field.disabled %}disabled{% endif %}
+                           data-debounce="300"
+                           hx-post="/api/validate/{{ field_id }}"
+                           hx-trigger="change"
+                           hx-include="[name='{{ field_name }}']"
+                           hx-target="#field-feedback-{{ field_id }}"
+                           hx-swap="innerHTML"
+                           hx-on::after-request="window.handleFieldValidation(event, this)"
+                           data-feedback-id="field-feedback-{{ field_id }}">
+                    <label class="form-check-label" for="{{ field_id }}__{{ option_value }}">
+                        {{ option_label }}
+                    </label>
+                </div>
+            {% endfor %}
+        </div>
+
     {% elif field_type == 'checkbox' %}
         <div class="form-check form-switch">
             <input type="checkbox"

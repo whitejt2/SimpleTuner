@@ -392,6 +392,7 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
             section="loss_functions",
             default_value=list(dense_tasks),
             choices=[{"value": task, "label": task.title()} for task in dense_tasks],
+            custom_component="checkbox_group",
             dependencies=dense_dependency,
             help_text="Ordered task rotation. The maintained Krea preset enables all five tasks.",
             tooltip="Order is deterministic and checkpointed: pose, segmentation, normal, pointmap, matting.",

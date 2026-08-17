@@ -1109,9 +1109,34 @@
             job_id: formData.get('job_id')
         };
 
+        const multiValueNames = new Set();
+        this.form.querySelectorAll('select[multiple][name]').forEach((element) => {
+            multiValueNames.add(element.name);
+        });
+        const checkboxCounts = new Map();
+        this.form.querySelectorAll('input[type="checkbox"][name]').forEach((element) => {
+            checkboxCounts.set(element.name, (checkboxCounts.get(element.name) || 0) + 1);
+        });
+        checkboxCounts.forEach((count, name) => {
+            if (count > 1) {
+                multiValueNames.add(name);
+            }
+        });
+        multiValueNames.forEach((name) => {
+            if (name.startsWith('--')) {
+                payload.trainer_config[name] = [];
+            }
+        });
+
         // Process form data
         for (const [key, value] of formData.entries()) {
             if (key.startsWith('--')) {
+                if (multiValueNames.has(key)) {
+                    if (value && value !== 'false') {
+                        payload.trainer_config[key].push(value);
+                    }
+                    continue;
+                }
                 const element = document.querySelector(`[name="${key}"]`);
                 if (element?.type === 'checkbox') {
                     if (element.checked) {
