@@ -1,4 +1,5 @@
 import math
+import logging
 import unittest
 from dataclasses import FrozenInstanceError
 
@@ -19,6 +20,11 @@ class ScalarWithItem:
 
 
 class TrainingDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        previous_disable_level = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previous_disable_level)
+
     def test_snapshot_covers_stable_training_namespaces_and_scalar_types(self):
         collector = DiagnosticsCollector(step=37)
         collector.contribute(DiagnosticNamespace.TRAIN, {"loss": ScalarWithItem(0.25)})

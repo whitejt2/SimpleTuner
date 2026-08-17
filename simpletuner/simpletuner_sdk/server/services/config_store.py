@@ -1396,6 +1396,31 @@ class ConfigStore:
                 )
                 validation.is_valid = False
 
+            def _config_value(name):
+                value = config.get(f"--{name}")
+                return config.get(name) if value is None else value
+
+            report_to = _config_value("report_to")
+            requested_trackers = {
+                item.strip().lower() for item in str(report_to or "none").split(",") if item.strip()
+            }
+            wandb_enabled = bool({"wandb", "all"} & requested_trackers)
+            for artifact_field in (
+                "wandb_artifact_upload_config",
+                "wandb_artifact_upload_logs",
+                "wandb_artifact_upload_checkpoints",
+            ):
+                if _config_value(artifact_field) and not wandb_enabled:
+                    validation.errors.append(f"{artifact_field} requires report_to to include W&B.")
+                    validation.is_valid = False
+            if _config_value("wandb_artifact_delete_local_after_upload") and not _config_value(
+                "wandb_artifact_upload_checkpoints"
+            ):
+                validation.errors.append(
+                    "Verified local checkpoint retirement requires W&B checkpoint upload to be enabled."
+                )
+                validation.is_valid = False
+
             # Resolution validation
             if "--resolution" in config:
                 res = config["--resolution"]

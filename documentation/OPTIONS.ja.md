@@ -17,6 +17,17 @@ simpletuner server --mode trainer --kubeflow \
   --kubeflow-orchestrator-url http://simpletuner-server.training.svc:8001
 ```
 
+## W&B 診断とアーティファクト
+
+スカラー診断は明示的なグローバルステップで同期されます。編集済み設定、ログ、
+チェックポイントのアップロードは `--wandb_artifact_upload_config`、
+`--wandb_artifact_upload_logs`、`--wandb_artifact_upload_checkpoints` で個別に
+有効化し、既定では無効です。ローカル削除には
+`--wandb_artifact_delete_local_after_upload=true`、W&B の `COMMITTED` 状態、
+一致するチェックサム、アクティブな読み取り処理がないこと、および
+`--wandb_artifact_minimum_local_checkpoints` の保持条件が必要です。不確実な場合は
+常にローカルファイルを保持します。完全な安全仕様は英語版の同じ節を参照してください。
+
 `--kubeflow-poll-interval` は TrainJob の調整間隔を制御し、デフォルトは 5 秒です。クラスター管理者は TrainingRuntime、Kueue キュー、ServiceAccount 権限、イメージプル設定、および共有モデル/データストレージを用意します。
 
 ### JSON 設定ファイル形式

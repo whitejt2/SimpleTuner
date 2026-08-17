@@ -164,6 +164,15 @@ class ArtifactRedactionTests(unittest.TestCase):
 
             self.assertFalse(staging_directory.exists())
 
+    def test_log_only_staging_does_not_implicitly_upload_configuration(self):
+        with stage_redacted_artifacts(
+            {"token": "hf_config_must_not_be_included"},
+            {"trainer": "safe log line"},
+            include_config=False,
+        ) as staged:
+            self.assertEqual([path.name for path in staged.files], ["trainer.log"])
+            self.assertEqual(staged.files[0].read_text(encoding="utf-8"), "safe log line")
+
 
 if __name__ == "__main__":
     unittest.main()

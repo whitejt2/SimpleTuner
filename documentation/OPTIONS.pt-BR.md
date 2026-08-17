@@ -17,6 +17,18 @@ simpletuner server --mode trainer --kubeflow \
   --kubeflow-orchestrator-url http://simpletuner-server.training.svc:8001
 ```
 
+## Diagnósticos e artefatos do W&B
+
+Os diagnósticos escalares usam o passo global explícito. Os uploads de
+configuração redigida, logs e checkpoints ficam desativados por padrão por meio
+de `--wandb_artifact_upload_config`, `--wandb_artifact_upload_logs` e
+`--wandb_artifact_upload_checkpoints`. A fila é limitada e recuperável. A
+remoção local requer `--wandb_artifact_delete_local_after_upload=true`, estado
+W&B `COMMITTED`, checksums correspondentes, nenhum leitor ativo e a retenção
+mínima de `--wandb_artifact_minimum_local_checkpoints`. Qualquer falha mantém os
+arquivos locais. Consulte a seção equivalente em inglês para o contrato de
+segurança completo.
+
 `--kubeflow-poll-interval` controla a reconciliação do TrainJob e tem padrão de cinco segundos. O administrador do cluster fornece o TrainingRuntime, a fila do Kueue, as permissões de ServiceAccount, a configuração de pull de imagem e o armazenamento compartilhado de modelos/dados.
 
 ### Formato do arquivo de configuracao JSON

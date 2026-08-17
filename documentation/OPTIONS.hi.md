@@ -17,6 +17,17 @@ simpletuner server --mode trainer --kubeflow \
   --kubeflow-orchestrator-url http://simpletuner-server.training.svc:8001
 ```
 
+## W&B डायग्नोस्टिक्स और आर्टिफ़ैक्ट
+
+स्केलर डायग्नोस्टिक्स स्पष्ट ग्लोबल स्टेप के साथ सिंक होते हैं। संशोधित कॉन्फ़िगरेशन,
+लॉग और चेकपॉइंट अपलोड `--wandb_artifact_upload_config`,
+`--wandb_artifact_upload_logs` और `--wandb_artifact_upload_checkpoints` से अलग-अलग
+सक्षम होते हैं और डिफ़ॉल्ट रूप से बंद हैं। स्थानीय हटाने के लिए
+`--wandb_artifact_delete_local_after_upload=true`, W&B `COMMITTED` स्थिति, मेल खाते
+चेकसम, कोई सक्रिय रीडर नहीं और `--wandb_artifact_minimum_local_checkpoints` प्रतिधारण
+आवश्यक है। किसी भी विफलता या अनिश्चित स्थिति में स्थानीय फ़ाइलें रखी जाती हैं। पूर्ण सुरक्षा
+अनुबंध के लिए अंग्रेज़ी संस्करण का संबंधित भाग देखें।
+
 `--kubeflow-poll-interval` TrainJob reconciliation को नियंत्रित करता है और इसका default पाँच सेकंड है। Cluster administrator TrainingRuntime, Kueue queue, ServiceAccount permissions, image pull configuration और shared model/data storage प्रदान करता है।
 
 ### JSON Configuration file format

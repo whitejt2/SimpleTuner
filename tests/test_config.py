@@ -105,3 +105,62 @@ class CrepaProviderCliTests(__import__("unittest").TestCase):
 
         self.assertEqual(args.crepa_encoder, self.CRADIO_URI)
         self.assertFalse(hasattr(args, "crepa_model"))
+
+
+class WandbArtifactCliTests(__import__("unittest").TestCase):
+    @staticmethod
+    def _required_args():
+        return CrepaProviderCliTests._required_args()
+
+    def test_wandb_artifact_defaults_are_safe_and_disabled(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(self._required_args())
+
+        self.assertEqual(args.wandb_failure_policy, "warn")
+        self.assertFalse(args.wandb_artifact_upload_config)
+        self.assertFalse(args.wandb_artifact_upload_logs)
+        self.assertFalse(args.wandb_artifact_upload_checkpoints)
+        self.assertFalse(args.wandb_artifact_delete_local_after_upload)
+        self.assertEqual(args.wandb_artifact_queue_size, 2)
+        self.assertEqual(args.wandb_artifact_retries, 2)
+        self.assertEqual(args.wandb_artifact_retry_delay_seconds, 1.0)
+        self.assertEqual(args.wandb_artifact_max_log_bytes, 2 * 1024 * 1024)
+        self.assertEqual(args.wandb_artifact_minimum_local_checkpoints, 1)
+
+    def test_wandb_artifact_options_are_available_from_generated_cli(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(
+            self._required_args()
+            + [
+                "--wandb_failure_policy",
+                "raise",
+                "--wandb_artifact_upload_config",
+                "true",
+                "--wandb_artifact_upload_logs",
+                "true",
+                "--wandb_artifact_upload_checkpoints",
+                "true",
+                "--wandb_artifact_queue_size",
+                "4",
+                "--wandb_artifact_retries",
+                "5",
+                "--wandb_artifact_retry_delay_seconds",
+                "0.25",
+                "--wandb_artifact_delete_local_after_upload",
+                "true",
+                "--wandb_artifact_minimum_local_checkpoints",
+                "2",
+            ]
+        )
+
+        self.assertEqual(args.wandb_failure_policy, "raise")
+        self.assertTrue(args.wandb_artifact_upload_config)
+        self.assertTrue(args.wandb_artifact_upload_logs)
+        self.assertTrue(args.wandb_artifact_upload_checkpoints)
+        self.assertEqual(args.wandb_artifact_queue_size, 4)
+        self.assertEqual(args.wandb_artifact_retries, 5)
+        self.assertEqual(args.wandb_artifact_retry_delay_seconds, 0.25)
+        self.assertTrue(args.wandb_artifact_delete_local_after_upload)
+        self.assertEqual(args.wandb_artifact_minimum_local_checkpoints, 2)

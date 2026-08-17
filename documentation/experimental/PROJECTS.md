@@ -73,7 +73,12 @@ the entire dataset.
 
 Structured training diagnostics, validation media, bounded asynchronous
 artifacts, and useful live logs. Checkpoint upload and deletion remain separate,
-explicit, off-by-default controls.
+explicit, off-by-default controls. The Projects detail reads the path-free local
+upload journal and shows queued/uploading/succeeded/failed counts, verified
+remote commits, retirement outcomes, and the latest redacted error. It never
+embeds checkpoint paths or owns a second settings store; Configure links to the
+canonical Publishing fields. See [W&B diagnostics and artifacts](../OPTIONS.md#wandb-diagnostics-and-artifacts)
+for redaction, offline behavior, crash recovery, shutdown, and deletion gates.
 
 ### sFAD Caption Dropout
 

@@ -244,19 +244,24 @@ def stage_redacted_artifacts(
     logs: Mapping[str, Any] | None = None,
     *,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    include_config: bool = True,
 ) -> Iterator[StagedRedactedArtifacts]:
     """Write bounded redacted files into a temporary directory and clean it."""
 
     if isinstance(max_log_bytes, bool) or not isinstance(max_log_bytes, int) or max_log_bytes <= 0:
         raise ValueError("max_log_bytes must be a positive integer")
+    if not include_config and not logs:
+        raise ValueError("at least one redacted config or log artifact must be selected")
     with tempfile.TemporaryDirectory(prefix="simpletuner-wandb-redacted-") as directory:
         root = Path(directory)
-        config_path = root / "config.json"
-        config_path.write_text(
-            json.dumps(redact_artifact_payload(config), indent=2, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        staged_files = [config_path]
+        staged_files = []
+        if include_config:
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(redact_artifact_payload(config), indent=2, sort_keys=True, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            staged_files.append(config_path)
         for name, source in (logs or {}).items():
             text, truncated = _read_log_source(source, max_log_bytes)
             if truncated:

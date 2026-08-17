@@ -334,6 +334,7 @@ class ArtifactUploadStatus:
     snapshot_checksum: Optional[str] = None
     retirement_status: Optional[str] = None
     retirement_reason: Optional[str] = None
+    remote_committed: bool = False
 
 
 @dataclass(slots=True)
@@ -348,6 +349,7 @@ class _UploadJob:
     snapshot_checksum: Optional[str] = None
     retirement_status: Optional[str] = None
     retirement_reason: Optional[str] = None
+    remote_committed: bool = False
 
     def public(self) -> ArtifactUploadStatus:
         return ArtifactUploadStatus(
@@ -361,6 +363,7 @@ class _UploadJob:
             snapshot_checksum=self.snapshot_checksum,
             retirement_status=self.retirement_status,
             retirement_reason=self.retirement_reason,
+            remote_committed=self.remote_committed,
         )
 
 
@@ -438,6 +441,7 @@ class ArtifactUploadManager:
                     "snapshot_checksum": job.snapshot_checksum,
                     "retirement_status": job.retirement_status,
                     "retirement_reason": job.retirement_reason,
+                    "remote_committed": job.remote_committed,
                     "result": job.result if isinstance(job.result, (str, int, float, bool, type(None))) else repr(job.result),
                 }
                 for job in self._jobs.values()
@@ -484,6 +488,7 @@ class ArtifactUploadManager:
                 snapshot_checksum=item.get("snapshot_checksum"),
                 retirement_status=item.get("retirement_status"),
                 retirement_reason=item.get("retirement_reason"),
+                remote_committed=bool(item.get("remote_committed", False)),
             )
         return resume_ids
 
@@ -580,6 +585,7 @@ class ArtifactUploadManager:
                         job.status = "succeeded"
                         job.error = None
                         job.result = result
+                        job.remote_committed = isinstance(result, CommittedArtifactReceipt) and result.committed
                         self._persist_journal()
                     with self._lock:
                         retirement_allowed = self._allow_retirement
@@ -671,13 +677,21 @@ class ArtifactUploadManager:
 class WandbCheckpointUploader:
     """Create one W&B artifact from a verified immutable checkpoint snapshot."""
 
-    def __init__(self, wandb_module: Any, run: Any, *, artifact_prefix: str) -> None:
+    def __init__(
+        self,
+        wandb_module: Any,
+        run: Any,
+        *,
+        artifact_prefix: str,
+        allow_commit_receipts: bool = True,
+    ) -> None:
         if not callable(getattr(run, "log_artifact", None)):
             raise ValueError("W&B run must provide log_artifact")
         self.wandb = wandb_module
         self.run = run
         prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(artifact_prefix)).strip("-.")
         self.artifact_prefix = prefix or "simpletuner"
+        self.allow_commit_receipts = bool(allow_commit_receipts)
 
     def __call__(self, snapshot: CheckpointSnapshot) -> Any:
         if not snapshot.verify():
@@ -715,7 +729,7 @@ class WandbCheckpointUploader:
             state = str(getattr(remote, "state", "")).upper()
         except Exception:
             return remote
-        if state != "COMMITTED":
+        if state != "COMMITTED" or not self.allow_commit_receipts:
             return remote
 
         def _optional_remote_value(name: str) -> Optional[str]:

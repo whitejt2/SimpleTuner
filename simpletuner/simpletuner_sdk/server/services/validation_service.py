@@ -388,6 +388,27 @@ class ValidationService:
                 "LoRA training cannot be combined with DeepSpeed. " "Clear deepspeed_config or use full model training.",
             )
 
+        artifact_fields = (
+            "wandb_artifact_upload_config",
+            "wandb_artifact_upload_logs",
+            "wandb_artifact_upload_checkpoints",
+        )
+        report_to = self._get_config_value(config, "report_to")
+        requested_trackers = {
+            item.strip().lower() for item in str(report_to or "none").split(",") if item.strip()
+        }
+        wandb_enabled = bool({"wandb", "all"} & requested_trackers)
+        for field_name in artifact_fields:
+            if self._get_config_value(config, field_name) and not wandb_enabled:
+                result.add_error(field_name, f"{field_name} requires report_to to include W&B.")
+        if self._get_config_value(config, "wandb_artifact_delete_local_after_upload") and not self._get_config_value(
+            config, "wandb_artifact_upload_checkpoints"
+        ):
+            result.add_error(
+                "wandb_artifact_delete_local_after_upload",
+                "Verified local checkpoint retirement requires W&B checkpoint upload to be enabled.",
+            )
+
         # Learning rate scheduler validations
         scheduler_raw = self._get_config_value(config, "lr_scheduler")
         warmup_raw = self._get_config_value(config, "lr_warmup_steps") or 0

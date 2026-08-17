@@ -65,6 +65,188 @@ def register_logging_fields(registry: "FieldRegistry") -> None:
         )
     )
 
+    wandb_dependency = [
+        FieldDependency(field="report_to", operator="in", values=["wandb", "all"], action="show")
+    ]
+    checkpoint_artifact_dependency = [
+        FieldDependency(field="wandb_artifact_upload_checkpoints", operator="equals", value=True, action="show")
+    ]
+    retirement_dependency = [
+        FieldDependency(
+            field="wandb_artifact_delete_local_after_upload", operator="equals", value=True, action="show"
+        )
+    ]
+    wandb_fields = (
+        ConfigField(
+            name="wandb_failure_policy",
+            arg_name="--wandb_failure_policy",
+            ui_label="W&B Failure Policy",
+            field_type=FieldType.SELECT,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value="warn",
+            choices=[
+                {"value": "warn", "label": "Warn and continue"},
+                {"value": "raise", "label": "Stop training"},
+                {"value": "disable", "label": "Disable after error"},
+            ],
+            dependencies=wandb_dependency,
+            help_text="Choose how W&B metric, media, and artifact failures affect training.",
+            tooltip="Warn continues with a visible error; raise stops; disable stops further W&B emissions after an error.",
+            importance=ImportanceLevel.ADVANCED,
+            order=1,
+            documentation="OPTIONS.md#--wandb_failure_policy",
+        ),
+        ConfigField(
+            name="wandb_artifact_upload_config",
+            arg_name="--wandb_artifact_upload_config",
+            ui_label="Upload Redacted Run Configuration",
+            field_type=FieldType.CHECKBOX,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=False,
+            dependencies=wandb_dependency,
+            help_text="Upload a redacted configuration artifact when the run finishes.",
+            tooltip="Secrets, environment values, credentials, and local paths are removed before upload.",
+            importance=ImportanceLevel.ADVANCED,
+            order=2,
+            documentation="OPTIONS.md#--wandb_artifact_upload_config",
+        ),
+        ConfigField(
+            name="wandb_artifact_upload_logs",
+            arg_name="--wandb_artifact_upload_logs",
+            ui_label="Upload Redacted Run Logs",
+            field_type=FieldType.CHECKBOX,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=False,
+            dependencies=wandb_dependency,
+            help_text="Upload bounded, redacted trainer logs when a local runtime log is available.",
+            tooltip="Web-launched runs provide stdout.log automatically; CLI runs can set SIMPLETUNER_LOG_FILE.",
+            importance=ImportanceLevel.ADVANCED,
+            order=3,
+            documentation="OPTIONS.md#--wandb_artifact_upload_logs",
+        ),
+        ConfigField(
+            name="wandb_artifact_max_log_bytes",
+            arg_name="--wandb_artifact_max_log_bytes",
+            ui_label="Maximum W&B Log Artifact Bytes",
+            field_type=FieldType.NUMBER,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=2 * 1024 * 1024,
+            validation_rules=[
+                ValidationRule(ValidationRuleType.MIN, value=1024, message="Must be at least 1024 bytes")
+            ],
+            dependencies=[
+                FieldDependency(field="wandb_artifact_upload_logs", operator="equals", value=True, action="show")
+            ],
+            help_text="Maximum source bytes included from each redacted log file.",
+            tooltip="Larger logs are truncated after this many source bytes.",
+            importance=ImportanceLevel.ADVANCED,
+            order=4,
+            documentation="OPTIONS.md#--wandb_artifact_max_log_bytes",
+        ),
+        ConfigField(
+            name="wandb_artifact_upload_checkpoints",
+            arg_name="--wandb_artifact_upload_checkpoints",
+            ui_label="Upload Checkpoints to W&B",
+            field_type=FieldType.CHECKBOX,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=False,
+            dependencies=wandb_dependency,
+            help_text="Upload completed checkpoints through a bounded background queue.",
+            tooltip="Only guarded checkpoints with manifests are uploaded; partial checkpoints are rejected.",
+            importance=ImportanceLevel.ADVANCED,
+            order=5,
+            documentation="OPTIONS.md#--wandb_artifact_upload_checkpoints",
+        ),
+        ConfigField(
+            name="wandb_artifact_queue_size",
+            arg_name="--wandb_artifact_queue_size",
+            ui_label="W&B Checkpoint Queue Size",
+            field_type=FieldType.NUMBER,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=2,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=1, message="Must be at least 1")],
+            dependencies=checkpoint_artifact_dependency,
+            help_text="Maximum number of pending checkpoint artifact uploads.",
+            tooltip="A bounded queue prevents uploads from consuming unbounded RAM or filesystem references.",
+            importance=ImportanceLevel.ADVANCED,
+            order=6,
+            documentation="OPTIONS.md#--wandb_artifact_queue_size",
+        ),
+        ConfigField(
+            name="wandb_artifact_retries",
+            arg_name="--wandb_artifact_retries",
+            ui_label="W&B Checkpoint Upload Retries",
+            field_type=FieldType.NUMBER,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=2,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0, message="Must be non-negative")],
+            dependencies=checkpoint_artifact_dependency,
+            help_text="Number of retries after a checkpoint artifact upload fails.",
+            tooltip="Retries use exponential backoff; exhausted failures retain local checkpoints.",
+            importance=ImportanceLevel.ADVANCED,
+            order=7,
+            documentation="OPTIONS.md#--wandb_artifact_retries",
+        ),
+        ConfigField(
+            name="wandb_artifact_retry_delay_seconds",
+            arg_name="--wandb_artifact_retry_delay_seconds",
+            ui_label="W&B Retry Delay",
+            field_type=FieldType.NUMBER,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=1.0,
+            step=0.25,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0.0, message="Must be non-negative")],
+            dependencies=checkpoint_artifact_dependency,
+            help_text="Initial retry delay in seconds for checkpoint artifacts.",
+            tooltip="Each subsequent retry doubles this delay.",
+            importance=ImportanceLevel.ADVANCED,
+            order=8,
+            documentation="OPTIONS.md#--wandb_artifact_retry_delay_seconds",
+        ),
+        ConfigField(
+            name="wandb_artifact_delete_local_after_upload",
+            arg_name="--wandb_artifact_delete_local_after_upload",
+            ui_label="Retire Verified Local Checkpoints",
+            field_type=FieldType.CHECKBOX,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=False,
+            dependencies=checkpoint_artifact_dependency,
+            help_text="Delete eligible old local checkpoints only after a verified W&B commit.",
+            tooltip="Advanced opt-in. Resume checkpoints, active readers, changed data, failed commits, and the newest retained checkpoints are never deleted.",
+            warning="Local deletion is irreversible; keep this disabled unless remote artifact recovery has been tested.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=9,
+            documentation="OPTIONS.md#--wandb_artifact_delete_local_after_upload",
+        ),
+        ConfigField(
+            name="wandb_artifact_minimum_local_checkpoints",
+            arg_name="--wandb_artifact_minimum_local_checkpoints",
+            ui_label="Minimum Local W&B Checkpoints",
+            field_type=FieldType.NUMBER,
+            tab="publishing",
+            section="wandb_artifacts",
+            default_value=1,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0, message="Must be non-negative")],
+            dependencies=retirement_dependency,
+            help_text="Minimum number of newest completed checkpoints that must remain local.",
+            tooltip="Set to at least 1 to preserve the newest local recovery point.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=10,
+            documentation="OPTIONS.md#--wandb_artifact_minimum_local_checkpoints",
+        ),
+    )
+    for field in wandb_fields:
+        registry._add_field(field)
+
     # Checkpoint Step Interval
     registry._add_field(
         ConfigField(

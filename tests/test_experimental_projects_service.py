@@ -77,6 +77,61 @@ class ExperimentalProjectsServiceTests(unittest.TestCase):
         self.assertEqual(project.readiness, FeatureReadiness.UNAVAILABLE)
         self.assertIn("missing_dependency", {check.code for check in project.checks})
 
+    def test_wandb_project_reads_public_safe_queue_commit_and_retirement_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".wandb-checkpoint-artifacts.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "jobs": [
+                            {"status": "queued", "remote_committed": False},
+                            {"status": "uploading", "remote_committed": False},
+                            {
+                                "status": "succeeded",
+                                "remote_committed": True,
+                                "retirement_status": "retired",
+                            },
+                            {
+                                "status": "failed",
+                                "remote_committed": False,
+                                "error": "redacted upload error",
+                                "checkpoint_path": "/private/checkpoint-1",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            project = self.make_service().get_feature(
+                "wandb-diagnostics",
+                {"report_to": "wandb", "output_dir": str(root)},
+            )
+
+        status = project.artifact_status
+        self.assertTrue(project.enabled)
+        self.assertEqual(status.journal_state, "active")
+        self.assertEqual(status.queued, 1)
+        self.assertEqual(status.uploading, 1)
+        self.assertEqual(status.succeeded, 1)
+        self.assertEqual(status.failed, 1)
+        self.assertEqual(status.verified, 1)
+        self.assertEqual(status.retired, 1)
+        self.assertEqual(status.last_error, "redacted upload error")
+        self.assertNotIn("checkpoint_path", vars(status))
+
+    def test_wandb_project_reports_idle_without_creating_or_mutating_a_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = self.make_service().get_feature(
+                "wandb-diagnostics",
+                {"report_to": "wandb", "output_dir": str(root)},
+            )
+
+            self.assertEqual(project.artifact_status.journal_state, "idle")
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_missing_capability_is_unavailable(self):
         service = self.make_service(capability_probe=lambda name: name != "manifest-cache")
 

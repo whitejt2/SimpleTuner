@@ -56,6 +56,24 @@
         </div>
         {% endif %}
 
+        {% if project.artifact_status %}
+        <div class="table-responsive mt-3" data-wandb-artifact-status="true">
+            <h4 class="h6">W&B checkpoint artifacts</h4>
+            <table class="table table-sm align-middle mb-0" aria-label="W&B checkpoint artifact status">
+                <tbody>
+                    <tr><th scope="row">Journal</th><td>{{ project.artifact_status.journal_state }}</td></tr>
+                    <tr><th scope="row">Queue</th><td>{{ project.artifact_status.queued }} queued / {{ project.artifact_status.uploading }} uploading</td></tr>
+                    <tr><th scope="row">Uploads</th><td>{{ project.artifact_status.succeeded }} succeeded / {{ project.artifact_status.failed }} failed / {{ project.artifact_status.cancelled }} cancelled</td></tr>
+                    <tr><th scope="row">Verified</th><td>{{ project.artifact_status.verified }}</td></tr>
+                    <tr><th scope="row">Local retention</th><td>{{ project.artifact_status.retired }} retired / {{ project.artifact_status.retained }} retained</td></tr>
+                    {% if project.artifact_status.last_error %}
+                    <tr><th scope="row">Latest error</th><td>{{ project.artifact_status.last_error }}</td></tr>
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+
         <div class="d-flex flex-wrap gap-2 mt-4">
             <a class="btn btn-primary btn-sm" data-project-configure="true" href="{{ project.configure_url }}">Configure</a>
             <a class="btn btn-outline-secondary btn-sm" href="{{ docs_url(project.documentation_url) }}">Documentation</a>

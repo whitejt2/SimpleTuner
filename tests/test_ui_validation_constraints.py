@@ -63,6 +63,19 @@ class UIValidationConstraintTests(unittest.TestCase):
             validation.errors,
         )
 
+    def test_local_wandb_retirement_requires_checkpoint_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = ConfigStore(config_dir=Path(tmpdir), config_type="model")
+            validation = store.validate_config(
+                {
+                    "--wandb_artifact_delete_local_after_upload": True,
+                    "--wandb_artifact_upload_checkpoints": False,
+                }
+            )
+
+        self.assertFalse(validation.is_valid)
+        self.assertTrue(any("checkpoint upload" in error.lower() for error in validation.errors))
+
 
 class ValidationServiceConstraintTests(unittest.TestCase):
     def test_validation_service_flags_full_quantization(self) -> None:
@@ -97,6 +110,25 @@ class ValidationServiceConstraintTests(unittest.TestCase):
         self.assertTrue(
             any(msg.field == "deepspeed_config" and msg.severity == ValidationSeverity.ERROR for msg in result.messages),
             [msg.to_dict() for msg in result.messages],
+        )
+
+    def test_validation_service_requires_wandb_reporting_for_artifact_uploads(self) -> None:
+        result = ValidationService().validate_configuration(
+            {
+                "report_to": "tensorboard",
+                "wandb_artifact_upload_config": True,
+                "num_train_epochs": 1,
+            },
+            validate_paths=False,
+            estimate_vram=False,
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertTrue(
+            any(
+                msg.field == "wandb_artifact_upload_config" and msg.severity == ValidationSeverity.ERROR
+                for msg in result.messages
+            )
         )
 
     def test_validation_service_requires_s3_config_for_remote_resume(self) -> None:

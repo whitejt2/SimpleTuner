@@ -278,6 +278,9 @@ class Trainer:
     publishing_manager = None
     wandb_diagnostics_sink = None
     wandb_artifact_manager = None
+    _wandb_public_config = None
+    _wandb_run_artifacts_uploaded = False
+    _wandb_reported_artifact_failures = None
     _cleanup_invoked = False
 
     def __init__(
@@ -303,6 +306,9 @@ class Trainer:
         self.publishing_manager = None
         self.wandb_diagnostics_sink = None
         self.wandb_artifact_manager = None
+        self._wandb_public_config = None
+        self._wandb_run_artifacts_uploaded = False
+        self._wandb_reported_artifact_failures = set()
         self.should_abort = False
         self._external_abort_checker = None
         self._manual_validation_consumer: Optional[Callable[[], bool]] = None
@@ -549,6 +555,52 @@ class Trainer:
         self.accelerator._simpletuner_wandb_diagnostics_sink = sink
         return sink
 
+    def _upload_wandb_run_artifacts(self) -> bool:
+        if bool(getattr(self, "_wandb_run_artifacts_uploaded", False)):
+            return False
+        if not bool(getattr(self.accelerator, "is_main_process", True)):
+            return False
+        upload_config = bool(getattr(self.config, "wandb_artifact_upload_config", False))
+        upload_logs = bool(getattr(self.config, "wandb_artifact_upload_logs", False))
+        if not upload_config and not upload_logs:
+            return False
+
+        logs: dict[str, Path] = {}
+        if upload_logs:
+            seen_paths = set()
+            for name, variable in (
+                ("runtime", "SIMPLETUNER_RUNTIME_LOG_FILE"),
+                ("trainer", "SIMPLETUNER_LOG_FILE"),
+            ):
+                configured_path = os.environ.get(variable)
+                if not configured_path:
+                    continue
+                path = Path(configured_path).expanduser()
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if resolved in seen_paths or not resolved.is_file():
+                    continue
+                seen_paths.add(resolved)
+                logs[name] = resolved
+        if not upload_config and not logs:
+            logger.warning("W&B log artifact upload was enabled, but no local trainer log is available")
+            return False
+
+        raw_name = str(getattr(self.config, "tracker_run_name", None) or self.job_id or "simpletuner")
+        artifact_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_name).strip("-.") or "simpletuner"
+        uploaded = self._ensure_wandb_diagnostics_sink().upload_redacted_run_artifacts(
+            config=getattr(self, "_wandb_public_config", None) or {},
+            logs=logs,
+            enabled=True,
+            include_config=upload_config,
+            artifact_name=f"{artifact_prefix}-run-diagnostics",
+            max_log_bytes=int(getattr(self.config, "wandb_artifact_max_log_bytes", 2 * 1024 * 1024)),
+        )
+        self._wandb_run_artifacts_uploaded = bool(uploaded)
+        return bool(uploaded)
+
     def _enrich_step_diagnostics(self, metrics: Mapping[str, Any]) -> dict[str, Any]:
         enriched = dict(metrics)
         duration = getattr(getattr(self, "iteration_tracker", None), "latest_step_duration", None)
@@ -676,12 +728,26 @@ class Trainer:
         if manager is None:
             return
         try:
-            manager.poll()
-        except ArtifactUploadError as error:
-            failure_policy = getattr(self._ensure_wandb_diagnostics_sink(), "failure_policy", "warn")
+            results = manager.poll(raise_errors=False)
+        except Exception as error:
+            logger.error("Unable to poll W&B checkpoint artifact worker: %s", type(error).__name__)
+            return
+        reported = getattr(self, "_wandb_reported_artifact_failures", None)
+        if reported is None:
+            reported = set()
+            self._wandb_reported_artifact_failures = reported
+        failure_policy = getattr(self._ensure_wandb_diagnostics_sink(), "failure_policy", "warn")
+        for result in results:
+            if result.status != "failed" or result.job_id in reported:
+                continue
+            reported.add(result.job_id)
+            error = result.error or "checkpoint artifact upload failed"
             if failure_policy == "raise":
-                raise
+                raise ArtifactUploadError(error)
             logger.error("W&B checkpoint artifact worker reported failure: %s", error)
+            if failure_policy == "disable":
+                manager.close(drain=False, raise_errors=False)
+                break
 
     def _drain_wandb_checkpoint_artifacts(self) -> None:
         manager = getattr(self, "wandb_artifact_manager", None)
@@ -5444,6 +5510,7 @@ class Trainer:
                 delattr(public_args, "sana_complex_human_instruction")
 
             public_args_payload = self._sanitize_for_json(vars(public_args))
+            self._wandb_public_config = public_args_payload
             # Hash the contents of public_args to reflect a deterministic ID for a single set of params:
             public_args_hash = hashlib.md5(json.dumps(public_args_payload, sort_keys=True).encode("utf-8")).hexdigest()
             project_name, tracker_run_name = self._resolve_tracker_identifiers()
@@ -6148,6 +6215,11 @@ class Trainer:
                 self.bf.stop_fetching()
         except Exception as exc:
             logger.debug("Failed to stop batch fetcher during cleanup: %s", exc, exc_info=True)
+
+        try:
+            self._upload_wandb_run_artifacts()
+        except Exception as exc:
+            logger.debug("Failed to upload final W&B run artifacts during cleanup: %s", type(exc).__name__)
 
         try:
             self._close_wandb_checkpoint_artifacts()
@@ -7923,6 +7995,7 @@ class Trainer:
                     job_id=self.job_id,
                 )
                 self._emit_event(event)
+        self._upload_wandb_run_artifacts()
         self._close_wandb_checkpoint_artifacts()
         self.accelerator.end_training()
         # Emit training_complete event after all model saving and validation is complete

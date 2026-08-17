@@ -21,6 +21,24 @@ from simpletuner.helpers.training.error_handling import validate_deepspeed_compa
 
 
 def safety_check(args, accelerator):
+    requested_trackers = {
+        item.strip().lower() for item in str(getattr(args, "report_to", "none") or "none").split(",") if item.strip()
+    }
+    wandb_enabled = bool({"wandb", "all"} & requested_trackers)
+    for artifact_field in (
+        "wandb_artifact_upload_config",
+        "wandb_artifact_upload_logs",
+        "wandb_artifact_upload_checkpoints",
+    ):
+        if bool(getattr(args, artifact_field, False)) and not wandb_enabled:
+            raise ValueError(f"--{artifact_field} requires --report_to to include wandb.")
+    if bool(getattr(args, "wandb_artifact_delete_local_after_upload", False)) and not bool(
+        getattr(args, "wandb_artifact_upload_checkpoints", False)
+    ):
+        raise ValueError(
+            "--wandb_artifact_delete_local_after_upload requires --wandb_artifact_upload_checkpoints."
+        )
+
     if getattr(args, "distillation_method", None):
         from simpletuner.helpers.distillation.factory import DistillerFactory
 
@@ -59,7 +77,7 @@ def safety_check(args, accelerator):
                 )
                 args.base_model_precision = "int8-quanto"
 
-    if args.report_to == "wandb":
+    if wandb_enabled:
         if not is_wandb_available():
             raise ImportError("Make sure to install wandb if you want to use it for logging during training.")
         import wandb

@@ -1,5 +1,6 @@
 import os
 import inspect
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +70,11 @@ def snapshot(step=4):
 
 
 class WandbDiagnosticsSinkTests(unittest.TestCase):
+    def setUp(self):
+        previous_disable_level = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previous_disable_level)
+
     def test_wandb_request_detection_includes_all_platforms(self):
         self.assertTrue(wandb_requested("wandb"))
         self.assertTrue(wandb_requested("all"))
@@ -347,6 +353,37 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         self.assertTrue(all(not Path(item["path"]).exists() for item in artifact.files))
         run.log_artifact.assert_called_once_with(artifact)
 
+    def test_trainer_uploads_independently_selected_config_and_runtime_logs_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime_log = Path(directory) / "stdout.log"
+            runtime_log.write_text("token=hf_private_runtime", encoding="utf-8")
+            trainer = object.__new__(Trainer)
+            trainer.accelerator = SimpleNamespace(is_main_process=True)
+            trainer.config = SimpleNamespace(
+                wandb_artifact_upload_config=False,
+                wandb_artifact_upload_logs=True,
+                wandb_artifact_max_log_bytes=4096,
+                tracker_run_name="artifact run",
+            )
+            trainer._wandb_public_config = {"token": "hf_private_config"}
+            trainer._wandb_run_artifacts_uploaded = False
+            sink = MagicMock()
+            sink.upload_redacted_run_artifacts.return_value = True
+            trainer._ensure_wandb_diagnostics_sink = MagicMock(return_value=sink)
+
+            with patch.dict(os.environ, {"SIMPLETUNER_RUNTIME_LOG_FILE": str(runtime_log)}, clear=False):
+                self.assertTrue(trainer._upload_wandb_run_artifacts())
+                self.assertFalse(trainer._upload_wandb_run_artifacts())
+
+        sink.upload_redacted_run_artifacts.assert_called_once_with(
+            config={"token": "hf_private_config"},
+            logs={"runtime": runtime_log},
+            enabled=True,
+            include_config=False,
+            artifact_name="artifact-run-run-diagnostics",
+            max_log_bytes=4096,
+        )
+
     def test_trainer_enriches_step_metrics_with_runtime_throughput_data_and_gpu_memory(self):
         trainer = object.__new__(Trainer)
         trainer.accelerator = SimpleNamespace(num_processes=2)
@@ -426,6 +463,23 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
 
         self.assertIs(uploader.run, run)
         self.assertEqual(uploader.artifact_prefix, "my-training-run")
+        self.assertTrue(uploader.allow_commit_receipts)
+
+    def test_offline_sink_disables_remote_checkpoint_commit_receipts(self):
+        run = SimpleNamespace(
+            id="offline-run",
+            settings=SimpleNamespace(mode="offline"),
+            log_artifact=MagicMock(),
+        )
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([FakeTracker("wandb", run=run)]),
+            enabled=True,
+            wandb_module=FakeWandb(),
+        )
+
+        uploader = sink.create_checkpoint_uploader("offline")
+
+        self.assertFalse(uploader.allow_commit_receipts)
 
     def test_trainer_initializes_and_reuses_bounded_checkpoint_artifact_manager(self):
         trainer = object.__new__(Trainer)
@@ -538,6 +592,23 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         interrupted.should_abort = True
         interrupted._close_wandb_checkpoint_artifacts()
         interrupted.wandb_artifact_manager.close.assert_called_once_with(drain=False, raise_errors=False)
+
+    def test_trainer_reports_each_background_artifact_failure_only_once(self):
+        trainer = object.__new__(Trainer)
+        failed = SimpleNamespace(job_id="job-1", status="failed", error="upload rejected")
+        trainer.wandb_artifact_manager = MagicMock()
+        trainer.wandb_artifact_manager.poll.return_value = (failed,)
+        trainer._wandb_reported_artifact_failures = set()
+        trainer._ensure_wandb_diagnostics_sink = MagicMock(
+            return_value=SimpleNamespace(failure_policy="warn")
+        )
+
+        with self.assertLogs("SimpleTuner", level="ERROR") as captured:
+            trainer._poll_wandb_checkpoint_artifacts()
+            trainer._poll_wandb_checkpoint_artifacts()
+
+        self.assertEqual(len(captured.records), 1)
+        trainer.wandb_artifact_manager.poll.assert_called_with(raise_errors=False)
 
 
 if __name__ == "__main__":

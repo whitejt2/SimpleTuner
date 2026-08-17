@@ -17,6 +17,16 @@ simpletuner server --mode trainer --kubeflow \
   --kubeflow-orchestrator-url http://simpletuner-server.training.svc:8001
 ```
 
+## W&B 诊断与制品
+
+标量诊断使用明确的全局步数同步。脱敏配置、日志和检查点上传分别由
+`--wandb_artifact_upload_config`、`--wandb_artifact_upload_logs` 和
+`--wandb_artifact_upload_checkpoints` 控制，默认全部关闭。队列有上限并可从日志恢复。
+本地删除还必须启用 `--wandb_artifact_delete_local_after_upload`，并满足 W&B 状态为
+`COMMITTED`、校验和一致、没有活动读取者以及
+`--wandb_artifact_minimum_local_checkpoints` 保留要求。任何失败或不确定状态都会保留
+本地文件。完整安全约定请参阅英文版对应章节。
+
 `--kubeflow-poll-interval` 控制 TrainJob 调谐频率，默认为五秒。集群管理员负责提供 TrainingRuntime、Kueue 队列、ServiceAccount 权限、镜像拉取配置以及共享模型/数据存储。
 
 ### JSON 配置文件格式

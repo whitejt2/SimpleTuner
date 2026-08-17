@@ -117,6 +117,25 @@ class ExperimentalRegistryTests(unittest.TestCase):
         self.assertIn("transformers", feature.required_dependencies)
         self.assertIn("safetensors", feature.required_dependencies)
 
+    def test_wandb_entry_exposes_canonical_diagnostics_and_artifact_fields(self):
+        feature = self.registry.get("wandb-diagnostics")
+
+        self.assertEqual("report_to", feature.enable_field)
+        for field_name in (
+            "wandb_failure_policy",
+            "wandb_artifact_upload_config",
+            "wandb_artifact_upload_logs",
+            "wandb_artifact_max_log_bytes",
+            "wandb_artifact_upload_checkpoints",
+            "wandb_artifact_queue_size",
+            "wandb_artifact_retries",
+            "wandb_artifact_retry_delay_seconds",
+            "wandb_artifact_delete_local_after_upload",
+            "wandb_artifact_minimum_local_checkpoints",
+        ):
+            self.assertIn(field_name, feature.field_names)
+            self.assertIsNotNone(self.field_registry.get_field(field_name))
+
 
 if __name__ == "__main__":
     unittest.main()

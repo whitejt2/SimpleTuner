@@ -43,6 +43,22 @@ class ExperimentalTaskStatus:
 
 
 @dataclass(frozen=True)
+class WandbArtifactProjectStatus:
+    """Path-free aggregate of the local W&B checkpoint upload journal."""
+
+    journal_state: str
+    queued: int = 0
+    uploading: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    verified: int = 0
+    retired: int = 0
+    retained: int = 0
+    last_error: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class ExperimentalProject:
     """Configuration-aware view of static experimental feature metadata."""
 
@@ -58,6 +74,7 @@ class ExperimentalProject:
     documentation_url: str
     issue_url: str
     task_statuses: Tuple[ExperimentalTaskStatus, ...] = ()
+    artifact_status: Optional[WandbArtifactProjectStatus] = None
 
 
 DependencyProbe = Callable[[str], bool]
@@ -261,6 +278,13 @@ class ExperimentalProjectsService:
             from .dataset_service import inspect_huggingface_streaming_project
 
             return bool(inspect_huggingface_streaming_project(config)["enabled"])
+        if feature.slug == "wandb-diagnostics":
+            report_to = self._config_value(config, "report_to")
+            if isinstance(report_to, str):
+                return bool({"wandb", "all"} & {item.strip().lower() for item in report_to.split(",")})
+            if isinstance(report_to, (list, tuple, set)):
+                return any(str(item).strip().lower() in {"wandb", "all"} for item in report_to)
+            return False
         if feature.enable_field is None:
             return False
         return bool(self._config_value(config, feature.enable_field))
@@ -372,6 +396,47 @@ class ExperimentalProjectsService:
             )
         return tuple(rows)
 
+    def _wandb_artifact_status(self, config: Mapping[str, Any]) -> WandbArtifactProjectStatus:
+        output_dir = self._config_value(config, "output_dir")
+        if not output_dir:
+            return WandbArtifactProjectStatus(journal_state="not configured")
+        journal = Path(str(output_dir)).expanduser() / ".wandb-checkpoint-artifacts.json"
+        if not journal.is_file():
+            return WandbArtifactProjectStatus(journal_state="idle")
+        try:
+            if journal.stat().st_size > 4 * 1024 * 1024:
+                raise ValueError("upload journal exceeds the safe status display limit")
+            payload = json.loads(journal.read_text(encoding="utf-8"))
+            if payload.get("version") != 1 or not isinstance(payload.get("jobs"), list):
+                raise ValueError("upload journal format is unsupported")
+        except (OSError, ValueError, json.JSONDecodeError):
+            return WandbArtifactProjectStatus(journal_state="unreadable")
+
+        counts = {name: 0 for name in ("queued", "uploading", "succeeded", "failed", "cancelled")}
+        verified = retired = retained = 0
+        last_error = None
+        for job in payload["jobs"]:
+            if not isinstance(job, Mapping):
+                continue
+            status = str(job.get("status", ""))
+            if status in counts:
+                counts[status] += 1
+            verified += int(bool(job.get("remote_committed")))
+            retired += int(job.get("retirement_status") == "retired")
+            retained += int(job.get("retirement_status") == "retained")
+            if status == "failed" and job.get("error"):
+                from simpletuner.helpers.training.artifact_redaction import redact_text
+
+                last_error = redact_text(str(job["error"]))[:500]
+        return WandbArtifactProjectStatus(
+            journal_state="active",
+            verified=verified,
+            retired=retired,
+            retained=retained,
+            last_error=last_error,
+            **counts,
+        )
+
     def _project(self, feature: ExperimentalFeature, config: Mapping[str, Any]) -> ExperimentalProject:
         enabled = self._enabled(feature, config)
         checks = self._checks(feature, config)
@@ -395,6 +460,7 @@ class ExperimentalProjectsService:
             documentation_url=feature.documentation_url,
             issue_url=feature.issue_url,
             task_statuses=self._dense_task_statuses(config) if feature.slug == "sapiens2-dense-anchors" else (),
+            artifact_status=self._wandb_artifact_status(config) if feature.slug == "wandb-diagnostics" else None,
         )
 
     def list_features(self, config: Optional[Mapping[str, Any]] = None) -> Tuple[ExperimentalProject, ...]:
@@ -411,6 +477,7 @@ experimental_projects_service = ExperimentalProjectsService()
 __all__ = [
     "ExperimentalProject",
     "ExperimentalTaskStatus",
+    "WandbArtifactProjectStatus",
     "ExperimentalProjectsService",
     "PreflightCheck",
     "experimental_projects_service",

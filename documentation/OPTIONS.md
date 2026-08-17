@@ -2000,6 +2000,80 @@ Upstream option mapping (LayerSync → SimpleTuner):
 - **Why**: Enables integration with platforms like TensorBoard, wandb, or comet_ml for monitoring. Use multiple values separated by a comma to report to multiple trackers;
 - **Choices**: wandb, tensorboard, comet_ml
 
+### W&B diagnostics and artifacts
+
+W&B scalar diagnostics use the optimizer step as their explicit global step and
+include stable namespaces for training, optimizer, data throughput, memory,
+validation, CREPA, identity, and dense-anchor metrics. Validation images use
+`--tracker_image_layout`. The artifact controls below are independent and all
+uploads are disabled by default.
+
+#### `--wandb_failure_policy`
+
+- **Choices**: `warn` (default), `raise`, `disable`.
+- **Behavior**: `warn` reports a visible error and continues; `raise` stops the
+  run; `disable` prevents later W&B emissions after the first failure.
+
+#### `--wandb_artifact_upload_config`
+
+Uploads a bounded run-diagnostics artifact containing the configuration after
+recursive redaction. Tokens, credentials, authorization headers, URL
+credentials, environment secrets, user/home paths, dataset paths, output paths,
+and cache paths are removed. Default: `false`.
+
+#### `--wandb_artifact_upload_logs`
+
+Uploads a redacted runtime log when one is available. Web-launched jobs expose
+their `stdout.log` automatically. CLI jobs may set `SIMPLETUNER_LOG_FILE` to an
+existing log. Local source logs are never deleted. Default: `false`.
+
+#### `--wandb_artifact_max_log_bytes`
+
+Maximum source bytes read from each selected log before truncation. Default:
+`2097152` (2 MiB); minimum: `1024`.
+
+#### `--wandb_artifact_upload_checkpoints`
+
+Uploads only completed standard checkpoints containing both the completion
+guard and checkpoint manifest. A rank-zero background worker hashes an immutable
+snapshot, uses a bounded queue, retries transient failures, waits for the W&B
+artifact commit, and journals recoverable upload state in
+`.wandb-checkpoint-artifacts.json` under `output_dir`. Default: `false`.
+
+#### `--wandb_artifact_queue_size`
+
+Maximum queued checkpoint uploads. Full queues report backpressure without
+deleting or mutating the checkpoint. Default: `2`; minimum: `1`.
+
+#### `--wandb_artifact_retries` and `--wandb_artifact_retry_delay_seconds`
+
+Retry count and initial exponential-backoff delay. Defaults: `2` retries and
+`1.0` second. Training shutdown drains queued uploads; an abort cancels queued
+work and retains local files. Interrupted queued/uploading jobs are recovered
+from the journal on the next run using the same output directory.
+
+#### `--wandb_artifact_delete_local_after_upload`
+
+Advanced, irreversible opt-in local retirement. Default: `false`. A checkpoint
+is eligible only after W&B `wait()` returns an artifact in `COMMITTED` state,
+the receipt matches the local snapshot checksum, a second full local checksum
+verification passes, no Hub upload or other reader is active, the checkpoint is
+not selected for resume, and minimum local retention is satisfied. Offline W&B
+runs cannot supply a remote committed receipt, so they retain local checkpoints.
+Every failure or uncertain state retains local data.
+
+#### `--wandb_artifact_minimum_local_checkpoints`
+
+Number of newest completed checkpoints that verified retirement must preserve.
+Default: `1`; minimum: `0`. Keeping at least one local recovery point is strongly
+recommended.
+
+The repeatable CPU proxy gate is
+`python tests/benchmark_wandb_diagnostics.py`. It fails when the disabled
+artifact polling path exceeds 5% of its paired training-step proxy and also
+reports the absolute scalar-emission cost. This measures host-side bookkeeping;
+it does not replace an end-to-end GPU throughput benchmark for a specific model.
+
 ## Environment configuration variables
 
 The above options apply for the most part, to `config.json` - but some entries must be set inside `config.env` instead.

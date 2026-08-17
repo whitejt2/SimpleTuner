@@ -242,6 +242,7 @@ class WandbDiagnosticsSink:
         logs: Optional[Mapping[str, Any]] = None,
         enabled: bool,
         artifact_name: str,
+        include_config: bool = True,
         max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     ) -> bool:
         """Upload explicitly enabled redacted config/log files without touching sources."""
@@ -253,7 +254,12 @@ class WandbDiagnosticsSink:
         if not callable(log_artifact):
             return self._handle_failure("run artifact upload", RuntimeError("W&B run cannot log artifacts"))
         try:
-            with stage_redacted_artifacts(config, logs, max_log_bytes=max_log_bytes) as staged:
+            with stage_redacted_artifacts(
+                config,
+                logs,
+                max_log_bytes=max_log_bytes,
+                include_config=include_config,
+            ) as staged:
                 artifact = self._wandb_module().Artifact(
                     artifact_name,
                     type="run-diagnostics",
@@ -282,7 +288,17 @@ class WandbDiagnosticsSink:
             raise RuntimeError("the active W&B tracker does not expose its run")
         from simpletuner.helpers.training.wandb_artifacts import WandbCheckpointUploader
 
-        return WandbCheckpointUploader(self._wandb_module(), run, artifact_prefix=artifact_prefix)
+        remote_commit_mode = str(self.run_identity.mode).strip().lower() not in {
+            "disabled",
+            "dryrun",
+            "offline",
+        }
+        return WandbCheckpointUploader(
+            self._wandb_module(),
+            run,
+            artifact_prefix=artifact_prefix,
+            allow_commit_receipts=remote_commit_mode,
+        )
 
 
 def log_non_wandb_trackers(accelerator: Any, snapshot: DiagnosticsSnapshot) -> None:

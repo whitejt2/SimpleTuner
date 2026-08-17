@@ -585,6 +585,8 @@ logger.info("Subprocess exiting")
         env.setdefault("WANDB_STDOUT_CAPTURE", "off")
         env.setdefault("WANDB_STDERR_CAPTURE", "off")
         env.setdefault("SIMPLETUNER_PARENT_PID", str(os.getpid()))
+        if self.log_file:
+            env["SIMPLETUNER_RUNTIME_LOG_FILE"] = self.log_file
 
         # Start the subprocess
         popen_kwargs = {

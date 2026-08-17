@@ -512,6 +512,23 @@ class WandbArtifactTests(unittest.TestCase):
             self.assertEqual(result.snapshot_checksum, snapshot.snapshot_checksum)
             self.assertEqual(result.commit_hash, "commit")
 
+    def test_offline_uploader_never_produces_remote_commit_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = CheckpointSnapshot.capture(create_checkpoint(Path(directory), 122))
+            local_commit = SimpleNamespace(state="COMMITTED", commit_hash="local-only")
+            pending = SimpleNamespace(wait=MagicMock(return_value=local_commit))
+            uploader = WandbCheckpointUploader(
+                FakeWandb(),
+                SimpleNamespace(log_artifact=MagicMock(return_value=pending)),
+                artifact_prefix="offline-run",
+                allow_commit_receipts=False,
+            )
+
+            result = uploader(snapshot)
+
+            self.assertIs(result, local_commit)
+            self.assertNotIsInstance(result, CommittedArtifactReceipt)
+
 
 if __name__ == "__main__":
     unittest.main()
