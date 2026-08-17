@@ -352,6 +352,7 @@ nav:
       - FlexAttention: attention/FLEX.md
       - Sliding Window (SLA): attention/SLA.md
     - Experimental:
+      - Projects Catalog: experimental/PROJECTS.md
       - AnyFlow: experimental/ANYFLOW.md
       - ConvRot / Hadamard SDNQ: experimental/CONVROT.md
       - Diff2Flow: experimental/DIFF2FLOW.md
