@@ -572,6 +572,33 @@ class DenseTeacherManagerTests(unittest.TestCase):
                 self.assertEqual((1024, 768), spec.size)
                 self.assertEqual(task in {DenseTask.NORMAL, DenseTask.POINTMAP}, spec.do_pad)
 
+    def test_default_loader_dispatches_every_dense_task_to_its_dedicated_class(self):
+        import transformers
+        from transformers import AutoModel
+
+        model_classes = {
+            DenseTask.POSE: transformers.Sapiens2ForPoseEstimation,
+            DenseTask.SEG: transformers.Sapiens2ForSemanticSegmentation,
+            DenseTask.NORMAL: transformers.Sapiens2ForNormalEstimation,
+            DenseTask.POINTMAP: transformers.Sapiens2ForPointmapEstimation,
+            DenseTask.MATTING: transformers.Sapiens2ForImageMatting,
+        }
+        for task, model_class in model_classes.items():
+            with self.subTest(task=task):
+                marker = object()
+                with (
+                    patch.object(model_class, "from_pretrained", return_value=marker) as loader,
+                    patch.object(AutoModel, "from_pretrained", side_effect=AssertionError("backbone loader used")),
+                ):
+                    result = Sapiens2DenseTeacherManager._load_model(
+                        "facebook/example",
+                        task=task.value,
+                        revision="pinned",
+                    )
+
+                self.assertIs(marker, result)
+                loader.assert_called_once_with("facebook/example", revision="pinned")
+
     def test_manager_requires_unload_before_switching_tasks(self):
         loaded = []
         cleared = []
@@ -582,7 +609,7 @@ class DenseTeacherManagerTests(unittest.TestCase):
             return self._processor(task)
 
         def load_model(repo_id, **kwargs):
-            loaded.append((repo_id, kwargs["revision"], kwargs["dtype"]))
+            loaded.append((repo_id, kwargs["revision"], kwargs["task"], kwargs["dtype"]))
             return torch.nn.Conv2d(3, 3, 1)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -602,6 +629,7 @@ class DenseTeacherManagerTests(unittest.TestCase):
             manager.unload()
 
         self.assertEqual(2, len(loaded))
+        self.assertEqual(["pose", "seg"], [entry[2] for entry in loaded])
         self.assertEqual([True, True], cleared)
         self.assertIsNone(manager.teacher)
 

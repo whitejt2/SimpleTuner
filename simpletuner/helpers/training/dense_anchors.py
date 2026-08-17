@@ -492,9 +492,23 @@ class Sapiens2DenseTeacherManager:
 
     @staticmethod
     def _load_model(repo_id: str, **kwargs):
-        from transformers import AutoModel
+        from transformers import (
+            Sapiens2ForImageMatting,
+            Sapiens2ForNormalEstimation,
+            Sapiens2ForPointmapEstimation,
+            Sapiens2ForPoseEstimation,
+            Sapiens2ForSemanticSegmentation,
+        )
 
-        return AutoModel.from_pretrained(repo_id, **kwargs)
+        task = DenseTask(kwargs.pop("task"))
+        model_classes = {
+            DenseTask.POSE: Sapiens2ForPoseEstimation,
+            DenseTask.SEG: Sapiens2ForSemanticSegmentation,
+            DenseTask.NORMAL: Sapiens2ForNormalEstimation,
+            DenseTask.POINTMAP: Sapiens2ForPointmapEstimation,
+            DenseTask.MATTING: Sapiens2ForImageMatting,
+        }
+        return model_classes[task].from_pretrained(repo_id, **kwargs)
 
     @staticmethod
     def _load_processor(repo_id: str, **kwargs):
@@ -528,7 +542,7 @@ class Sapiens2DenseTeacherManager:
         try:
             processor = self.processor_loader(spec.repo_id, **kwargs)
             preprocess_spec = Sapiens2DensePreprocessSpec.from_processor(spec.task, processor)
-            model = self.model_loader(spec.repo_id, **kwargs, dtype=torch.bfloat16)
+            model = self.model_loader(spec.repo_id, **kwargs, task=spec.task, dtype=torch.bfloat16)
             model.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
             self.teacher = Sapiens2DenseTeacher(model, spec, preprocess_spec)
         except BaseException:
