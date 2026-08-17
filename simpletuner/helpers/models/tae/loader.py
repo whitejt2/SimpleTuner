@@ -44,6 +44,13 @@ def _resolve_dtype(dtype: Union[str, torch.dtype, None]) -> torch.dtype:
     return torch.float16 if torch.cuda.is_available() else torch.float32
 
 
+def _disable_inplace_activations(module: torch.nn.Module) -> None:
+    """Keep differentiable preview decoding compatible with shared autograd graphs."""
+    for child in module.modules():
+        if bool(getattr(child, "inplace", False)):
+            child.inplace = False
+
+
 def _verify_checksum(path: Path, expected: str) -> bool:
     if not expected:
         return True
@@ -105,6 +112,7 @@ class ImageTAEDecoder(_BaseTAEDecoder):
     def __init__(self, model: AutoencoderTiny, device: torch.device, dtype: torch.dtype):
         super().__init__()
         self.model = model.eval()
+        _disable_inplace_activations(self.model)
         self.device = device
         self.dtype = dtype
 
@@ -136,6 +144,7 @@ class Flux2TAEDecoder(_BaseTAEDecoder):
     def __init__(self, model: TAEF2, device: torch.device, dtype: torch.dtype):
         super().__init__()
         self.model = model.eval()
+        _disable_inplace_activations(self.model)
         self.device = device
         self.dtype = dtype
 
@@ -156,6 +165,7 @@ class VideoTAEDecoder(_BaseTAEDecoder):
     def __init__(self, tae: TAEHV, parallel: bool, device: torch.device, dtype: torch.dtype):
         super().__init__()
         self.model = tae.eval()
+        _disable_inplace_activations(self.model)
         self.parallel = parallel
         self.device = device
         self.dtype = dtype
@@ -181,17 +191,7 @@ class VideoTAEDecoder(_BaseTAEDecoder):
         if latents.shape[1] == self.model.latent_channels:
             latents = latents.permute(0, 2, 1, 3, 4)
         latents = latents.to(device=self.device, dtype=self.dtype)
-        decode = self.model.decode_video
-        undecorated = getattr(decode, "__wrapped__", None)
-        if undecorated is None:
-            raise RuntimeError("The configured video TAE does not expose a differentiable decode implementation")
-        frames = undecorated(
-            self.model,
-            latents,
-            parallel=self.parallel,
-            show_progress_bar=False,
-        )
-        return frames.clamp(0, 1)
+        return self.model.decode_video_differentiable(latents)
 
 
 def _instantiate_image_decoder(spec: ImageTAESpec, device: torch.device, dtype: torch.dtype) -> ImageTAEDecoder:

@@ -246,3 +246,14 @@ class TAEHV(nn.Module):
         if skip_trim:
             return x
         return x[:, self.frames_to_trim :]
+
+    def decode_video_differentiable(self, x: torch.Tensor) -> torch.Tensor:
+        """Decode without the sequential memory copies or in-place clamp used for inference."""
+        skip_trim = self.is_cogvideox and x.shape[1] % 2 == 0
+        x = apply_model_with_memblocks(self.decoder, x, parallel=True, show_progress_bar=False)
+        x = x.clamp(0, 1)
+        if self.patch_size > 1:
+            x = F.pixel_shuffle(x, self.patch_size)
+        if skip_trim:
+            return x
+        return x[:, self.frames_to_trim :]
