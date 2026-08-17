@@ -16,11 +16,10 @@ if [[ -n "$(git status --porcelain)" ]]; then
     exit 1
 fi
 
-git fetch origin main
 git fetch upstream main
 
 sync_branch="sync/upstream-$(date -u +%F)"
-git switch -c "$sync_branch" origin/main
+git switch -c "$sync_branch" main
 git merge --no-commit --no-ff upstream/main
 
 scripts/install_latest_stable.sh --refresh

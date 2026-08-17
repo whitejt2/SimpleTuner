@@ -53,7 +53,7 @@ if [[ "$refresh" == true || ! -f "$lock_file" ]]; then
         --output-file "$lock_file"
 fi
 
-uv pip sync "$lock_file" --python .venv/bin/python --index-strategy unsafe-best-match
+uv pip sync "$lock_file" --python .venv/bin/python --index-strategy unsafe-best-match --reinstall-package simpletuner
 uv pip check --python .venv/bin/python
 
 .venv/bin/python - <<'PY'

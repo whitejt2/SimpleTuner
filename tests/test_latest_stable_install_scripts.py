@@ -59,7 +59,8 @@ class LatestStableInstallScriptTests(unittest.TestCase):
         self.assertNotIn("--prerelease disallow", script)
         self.assertNotIn("--prerelease allow", script)
         self.assertIn(
-            'uv pip sync "$lock_file" --python .venv/bin/python --index-strategy unsafe-best-match',
+            'uv pip sync "$lock_file" --python .venv/bin/python --index-strategy unsafe-best-match '
+            "--reinstall-package simpletuner",
             script,
         )
 
@@ -70,10 +71,9 @@ class LatestStableInstallScriptTests(unittest.TestCase):
         for required in (
             'expected_branch="main"',
             "git status --porcelain",
-            "git fetch origin main",
             "git fetch upstream main",
             'sync_branch="sync/upstream-',
-            'git switch -c "$sync_branch" origin/main',
+            'git switch -c "$sync_branch" main',
             "git merge --no-commit --no-ff upstream/main",
             'scripts/install_latest_stable.sh --refresh',
         ):
@@ -82,6 +82,8 @@ class LatestStableInstallScriptTests(unittest.TestCase):
 
         self.assertNotIn("git rebase", script)
         self.assertNotIn("git commit", script)
+        self.assertNotIn("git fetch origin", script)
+        self.assertNotIn("origin/main", script)
 
 
 if __name__ == "__main__":

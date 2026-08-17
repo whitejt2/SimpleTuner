@@ -844,7 +844,7 @@ pydantic-settings==2.15.0
     # via fastapi
 pyelftools==0.33
     # via humming-kernels
-pygments==2.20.0
+pygments==2.21.0
     # via rich
 pyjwt==2.13.0
     # via
@@ -1321,7 +1321,7 @@ wrapt==2.3.0
     # via smart-open
 xgrammar==0.2.3
     # via vllm
-xxhash==4.0.0
+xxhash==4.0.1
     # via
     #   datasets
     #   evaluate
