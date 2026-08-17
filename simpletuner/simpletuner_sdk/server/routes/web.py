@@ -10,9 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from ..dependencies.common import TabRenderData, get_config_store, get_tab_render_data
+from ..dependencies.common import TabRenderData, get_config_data, get_config_store, get_tab_render_data
 from ..services.cloud.auth import get_current_user
 from ..services.cloud.auth.models import User
+from ..services.experimental_projects_service import experimental_projects_service
 from ..services.search_service import SearchService
 from ..services.tab_service import TabService
 from ..services.webui_state import WebUIStateStore
@@ -126,6 +127,41 @@ async def render_tab(
     except Exception as e:
         logger.error(f"Error rendering tab '{tab_name}': {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to render tab: {str(e)}")
+
+
+@router.get("/trainer/projects/catalog", response_class=HTMLResponse)
+async def experimental_projects_catalog(
+    request: Request,
+    config_data=Depends(get_config_data),
+    _user: User = Depends(get_current_user),
+):
+    """Render the read-only experimental feature card catalog."""
+
+    return templates.TemplateResponse(
+        request=request,
+        name="components/projects/catalog.html",
+        context={"request": request, "projects": experimental_projects_service.list_features(config_data)},
+    )
+
+
+@router.get("/trainer/projects/{slug}", response_class=HTMLResponse)
+async def experimental_project_detail(
+    request: Request,
+    slug: str,
+    config_data=Depends(get_config_data),
+    _user: User = Depends(get_current_user),
+):
+    """Render one configuration-aware experimental feature detail."""
+
+    try:
+        project = experimental_projects_service.get_feature(slug, config_data)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return templates.TemplateResponse(
+        request=request,
+        name="components/projects/detail.html",
+        context={"request": request, "project": project},
+    )
 
 
 # Utility endpoints

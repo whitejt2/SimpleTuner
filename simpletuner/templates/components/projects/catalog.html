@@ -1,0 +1,21 @@
+<div class="d-grid gap-2" role="list" aria-label="Experimental features" data-projects-list="true">
+    {% for project in projects %}
+    <button type="button"
+            class="card bg-body-tertiary border-secondary text-start project-card"
+            data-project-card="true"
+            data-project-slug="{{ project.slug }}"
+            aria-selected="{{ 'true' if loop.first else 'false' }}"
+            hx-get="/web/trainer/projects/{{ project.slug }}"
+            hx-target="#experimental-project-detail"
+            hx-swap="innerHTML"
+            aria-controls="experimental-project-detail">
+        <span class="card-body py-3">
+            <span class="d-flex justify-content-between gap-3">
+                <span class="fw-semibold">{{ project.title }}</span>
+                <span class="badge text-bg-secondary">{{ project.readiness.value | replace('_', ' ') }}</span>
+            </span>
+            <span class="d-block small text-muted mt-1">{{ project.summary }}</span>
+        </span>
+    </button>
+    {% endfor %}
+</div>

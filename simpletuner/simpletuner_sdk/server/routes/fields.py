@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from simpletuner.simpletuner_sdk.server.services.cloud.auth.middleware import get_current_user
 from simpletuner.simpletuner_sdk.server.services.cloud.auth.models import User
 from simpletuner.simpletuner_sdk.server.services.field_registry_wrapper import lazy_field_registry as field_registry
+from simpletuner.simpletuner_sdk.server.services.experimental_projects_service import experimental_projects_service
 
 try:
     from simpletuner.simpletuner_sdk.server.services.field_registry import ImportanceLevel
@@ -24,6 +25,30 @@ from simpletuner.helpers.utils.checkpoint_manager import CheckpointManager
 from simpletuner.simpletuner_sdk.server.services.dataset_service import build_data_backend_choices
 
 router = APIRouter(prefix="/api/fields", tags=["fields"])
+
+
+@router.get("/projects/{slug}")
+async def get_experimental_project_fields(slug: str, _user: User = Depends(get_current_user)) -> Dict[str, Any]:
+    """Return canonical field metadata for a fork experimental feature."""
+
+    try:
+        project = experimental_projects_service.get_feature(slug, {})
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return {
+        "slug": project.slug,
+        "configure_url": project.configure_url,
+        "fields": [
+            {
+                "name": field.name,
+                "ui_label": field.ui_label,
+                "tab": field.tab,
+                "section": field.section,
+                "documentation": field.documentation,
+            }
+            for field in project.canonical_fields
+        ],
+    }
 
 
 @router.get("/metadata")

@@ -20,6 +20,7 @@ from ..services.webui_state import WebUIStateStore
 from ..utils.assets import get_asset_version
 from .custom_section_service import CUSTOM_SECTION_SERVICE
 from .dataset_service import build_data_backend_choices
+from .experimental_projects_service import experimental_projects_service
 from .hardware_service import detect_gpu_inventory
 from .prompt_library_service import PromptLibraryService
 
@@ -34,6 +35,7 @@ class TabType(str, Enum):
     MODEL = "model"
     TRAINING = "training"
     DATASETS = "datasets"
+    PROJECTS = "projects"
     ENVIRONMENTS = "environments"
     GIT_MIRROR = "git_mirror"
     VALIDATION = "validation"
@@ -117,6 +119,14 @@ class TabService:
                 template="datasets_tab.html",
                 description="Dataset loading and preprocessing",
                 extra_context_handler=self._datasets_tab_context,
+            ),
+            TabType.PROJECTS: TabConfig(
+                id="projects-catalog",
+                title="Projects",
+                icon="fas fa-flask",
+                template="trainer/projects.html",
+                description="Fork-maintained experimental training features",
+                extra_context_handler=self._projects_tab_context,
             ),
             TabType.VALIDATION: TabConfig(
                 id="validation-config",
@@ -369,6 +379,16 @@ class TabService:
             context["prompt_libraries"] = []
         return context
 
+    def _projects_tab_context(
+        self, context: Dict[str, Any], fields: List[Dict[str, Any]], config_values: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Provide the read-only fork experimental catalog and initial detail."""
+
+        projects = experimental_projects_service.list_features(context.get("raw_config") or {})
+        context["projects"] = projects
+        context["selected_project"] = projects[0] if projects else None
+        return context
+
     def _publishing_tab_context(
         self, context: Dict[str, Any], fields: List[Dict[str, Any]], config_values: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -611,6 +631,7 @@ class TabService:
             TabType.MODEL,
             TabType.TRAINING,
             TabType.DATASETS,
+            TabType.PROJECTS,
             TabType.VALIDATION,
             TabType.PUBLISHING,
             TabType.CHECKPOINTS,
