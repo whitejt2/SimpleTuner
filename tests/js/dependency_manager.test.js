@@ -364,6 +364,43 @@ describe('DependencyManager', () => {
             const state = manager.fieldStates.get('test_field');
             expect(state.value).toBe('new_value');
         });
+
+        test('toggles every checkbox registered for one dependent multi-value field', () => {
+            manager.loadMetadata({
+                fields: {
+                    sapiens2_dense_anchor_enabled: { section: 'loss' },
+                    sapiens2_dense_anchor_tasks: {
+                        section: 'loss',
+                        dependencies: [
+                            { field: 'sapiens2_dense_anchor_enabled', operator: 'equals', value: true },
+                        ],
+                    },
+                },
+            });
+
+            const enabled = document.createElement('input');
+            enabled.type = 'checkbox';
+            enabled.name = 'sapiens2_dense_anchor_enabled';
+            const container = document.createElement('div');
+            container.className = 'mb-3';
+            const tasks = ['pose', 'seg', 'normal', 'pointmap', 'matting'].map((value) => {
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.name = 'sapiens2_dense_anchor_tasks';
+                checkbox.value = value;
+                container.appendChild(checkbox);
+                return checkbox;
+            });
+            document.body.appendChild(container);
+
+            manager.registerField('sapiens2_dense_anchor_enabled', enabled, false);
+            tasks.forEach((task) => manager.registerField('sapiens2_dense_anchor_tasks', task));
+            expect(tasks.every((task) => task.disabled)).toBe(true);
+
+            manager.fieldChanged('sapiens2_dense_anchor_enabled', true);
+
+            expect(tasks.every((task) => !task.disabled)).toBe(true);
+        });
     });
 
     describe('fieldChanged', () => {

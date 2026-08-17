@@ -80,13 +80,25 @@ class DependencyManager {
      * @param {*} initialValue - Initial field value
      */
     registerField(fieldName, element, initialValue = null) {
-        // Store initial state
-        this.fieldStates.set(fieldName, {
-            value: initialValue || this.getFieldValue(element),
-            element: element,
-            visible: true,
-            enabled: true
-        });
+        // A custom field can consist of multiple controls with the same name.
+        // Keep the original element for backward compatibility and retain every
+        // control so dependency visibility/enabled state is applied to the group.
+        let state = this.fieldStates.get(fieldName);
+        if (state) {
+            state.elements = state.elements || [state.element];
+            if (!state.elements.includes(element)) {
+                state.elements.push(element);
+            }
+        } else {
+            state = {
+                value: initialValue ?? this.getFieldValue(element),
+                element: element,
+                elements: [element],
+                visible: true,
+                enabled: true
+            };
+            this.fieldStates.set(fieldName, state);
+        }
 
         // Add change listener
         element.addEventListener('change', (e) => {
@@ -198,30 +210,22 @@ class DependencyManager {
 
         state.visible = visible;
 
-        // Hidden fields are used for proxy values in custom UIs; nothing to toggle visibly
-        if (state.element.type === 'hidden') {
-            state.element.disabled = !visible;
-            return;
-        }
-
-        // Find the field container (usually the parent element with mb-3 class)
-        let container = state.element.closest('.mb-3') ||
-                       state.element.closest('.field-wrapper') ||
-                       state.element.parentElement;
-
-        if (container) {
-            if (visible) {
-                container.style.display = '';
-                container.classList.remove('field-hidden');
-                // Enable the field
-                state.element.disabled = false;
-            } else {
-                container.style.display = 'none';
-                container.classList.add('field-hidden');
-                // Disable the field to prevent submission
-                state.element.disabled = true;
+        const elements = state.elements || [state.element];
+        const containers = new Set();
+        elements.forEach((element) => {
+            element.disabled = !visible;
+            // Hidden fields are used for proxy values in custom UIs; nothing to toggle visibly.
+            if (element.type !== 'hidden') {
+                const container = element.closest('.mb-3') ||
+                                  element.closest('.field-wrapper') ||
+                                  element.parentElement;
+                if (container) containers.add(container);
             }
-        }
+        });
+        containers.forEach((container) => {
+            container.style.display = visible ? '' : 'none';
+            container.classList.toggle('field-hidden', !visible);
+        });
 
         // For sections, check if all fields are hidden
         this.updateSectionVisibility(fieldName);
@@ -289,15 +293,22 @@ class DependencyManager {
         Object.entries(values).forEach(([fieldName, value]) => {
             const state = this.fieldStates.get(fieldName);
             if (state && state.element) {
-                // Update element value
+                const elements = state.elements || [state.element];
+                // Update every element belonging to a repeated-value field.
                 if (state.element.type === 'checkbox') {
                     if (Array.isArray(value)) {
-                        state.element.checked = value.includes(state.element.value || 'on');
+                        elements.forEach((element) => {
+                            element.checked = value.includes(element.value || 'on');
+                        });
                     } else {
-                        state.element.checked = Boolean(value);
+                        elements.forEach((element) => {
+                            element.checked = Boolean(value);
+                        });
                     }
                 } else {
-                    state.element.value = value;
+                    elements.forEach((element) => {
+                        element.value = value;
+                    });
                 }
                 // Trigger change
                 this.fieldChanged(fieldName, value);

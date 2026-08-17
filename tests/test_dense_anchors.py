@@ -562,13 +562,15 @@ class DenseTeacherManagerTests(unittest.TestCase):
             Sapiens2DensePreprocessSpec.from_processor(DenseTask.POSE, invalid)
 
     def test_processor_contract_accepts_transformers_size_dict_attributes(self):
-        processor = self._processor("normal")
-        processor.size = SimpleNamespace(height=1024, width=768)
+        for task in DenseTask:
+            with self.subTest(task=task):
+                processor = self._processor(task.value)
+                processor.size = SimpleNamespace(height=1024, width=768)
 
-        spec = Sapiens2DensePreprocessSpec.from_processor(DenseTask.NORMAL, processor)
+                spec = Sapiens2DensePreprocessSpec.from_processor(task, processor)
 
-        self.assertEqual((1024, 768), spec.size)
-        self.assertTrue(spec.do_pad)
+                self.assertEqual((1024, 768), spec.size)
+                self.assertEqual(task in {DenseTask.NORMAL, DenseTask.POINTMAP}, spec.do_pad)
 
     def test_manager_requires_unload_before_switching_tasks(self):
         loaded = []

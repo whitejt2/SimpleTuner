@@ -1122,6 +1122,20 @@
                 multiValueNames.add(name);
             }
         });
+        Object.entries(trainerStore?.formValueStore || {}).forEach(([name, descriptor]) => {
+            if (descriptor?.multi || descriptor?.kind === 'multiple') {
+                multiValueNames.add(name);
+            }
+        });
+        const formDataCounts = new Map();
+        for (const [name] of formData.entries()) {
+            formDataCounts.set(name, (formDataCounts.get(name) || 0) + 1);
+        }
+        formDataCounts.forEach((count, name) => {
+            if (count > 1) {
+                multiValueNames.add(name);
+            }
+        });
         multiValueNames.forEach((name) => {
             if (name.startsWith('--')) {
                 payload.trainer_config[name] = [];
