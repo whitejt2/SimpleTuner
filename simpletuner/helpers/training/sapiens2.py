@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import gc
 import re
-import threading
 import time
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
 import torch
 import torch.nn.functional as F
+
+from simpletuner.helpers.training.auxiliary_cache import ProgressHeartbeat
 
 
 SAPIENS2_PRETRAIN_1B_REPO = "facebook/sapiens2-pretrain-1b"
@@ -100,58 +100,6 @@ class Sapiens2AssetSpec:
             "revision": self.revision,
             "preprocess": preprocess.cache_identity(),
         }
-
-
-class _OperationHeartbeat(AbstractContextManager):
-    def __init__(
-        self,
-        operation: str,
-        callback: Callable[[dict], None] | None,
-        interval: float,
-        clock: Callable[[], float],
-    ) -> None:
-        if interval <= 0:
-            raise ValueError("heartbeat interval must be positive")
-        self.operation = operation
-        self.callback = callback
-        self.interval = float(interval)
-        self.clock = clock
-        self._started_at = 0.0
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def _emit(self) -> None:
-        if self.callback is None:
-            return
-        self.callback(
-            {
-                "operation": self.operation,
-                "elapsed_seconds": max(0.0, self.clock() - self._started_at),
-            }
-        )
-
-    def _run(self) -> None:
-        while not self._stop.wait(self.interval):
-            self._emit()
-
-    def __enter__(self):
-        self._started_at = self.clock()
-        self._emit()
-        if self.callback is not None:
-            self._thread = threading.Thread(
-                target=self._run,
-                name=f"{self.operation}-heartbeat",
-                daemon=True,
-            )
-            self._thread.start()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=max(1.0, self.interval * 2))
-        self._emit()
-        return False
 
 
 class Sapiens2PretrainTeacher:
@@ -269,12 +217,15 @@ class Sapiens2TeacherManager:
     def teacher(self) -> Sapiens2PretrainTeacher | None:
         return self._teacher
 
-    def operation_heartbeat(self, operation: str) -> _OperationHeartbeat:
-        return _OperationHeartbeat(
+    def operation_heartbeat(
+        self, operation: str, payload_factory: Callable[[], Mapping] | None = None
+    ) -> ProgressHeartbeat:
+        return ProgressHeartbeat(
             operation,
             self.heartbeat_callback,
-            self.heartbeat_interval,
-            self.clock,
+            interval=self.heartbeat_interval,
+            clock=self.clock,
+            payload_factory=payload_factory,
         )
 
     def load(
