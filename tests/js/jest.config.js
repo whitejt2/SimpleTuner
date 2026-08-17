@@ -6,6 +6,9 @@
 
 module.exports = {
     testEnvironment: 'jsdom',
+    testEnvironmentOptions: {
+        url: 'http://localhost:3000/',
+    },
     rootDir: '../../',
     testMatch: ['<rootDir>/tests/js/**/*.test.js'],
     setupFilesAfterEnv: ['<rootDir>/tests/js/setup.js'],

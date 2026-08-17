@@ -233,12 +233,17 @@ describe('ApiClient edge cases', () => {
     });
 
     test('handles missing location gracefully', () => {
-        // When location is undefined, getBaseOrigin returns ""
-        delete global.location;
-        // Should not throw, but will return empty base
-        expect(() => window.ApiClient.apiBaseUrl).not.toThrow();
-        // Result will be just "" when no location
-        expect(window.ApiClient.apiBaseUrl).toBe('');
+        // jsdom 30 makes window.location non-configurable, so evaluate the
+        // browser utility against a minimal window object for this edge case.
+        const fs = require('fs');
+        const source = fs.readFileSync(
+            require.resolve('../../simpletuner/static/js/utils/api.js'),
+            'utf8'
+        );
+        const isolatedWindow = {};
+
+        expect(() => Function('window', source)(isolatedWindow)).not.toThrow();
+        expect(isolatedWindow.ApiClient.apiBaseUrl).toBe('');
     });
 
     test('handles null path by normalizing to root', () => {
