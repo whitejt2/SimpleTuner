@@ -1,4 +1,5 @@
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -11,7 +12,9 @@ from simpletuner.helpers.training.wandb_artifacts import (
     ArtifactUploadError,
     ArtifactUploadManager,
     CheckpointSnapshot,
+    CommittedArtifactReceipt,
     IncompleteCheckpointError,
+    VerifiedCheckpointRetirement,
     WandbCheckpointUploader,
 )
 from simpletuner.helpers.utils.checkpoint_manager import CheckpointManager
@@ -317,6 +320,197 @@ class WandbArtifactTests(unittest.TestCase):
 
             pending.wait.assert_called_once_with()
             self.assertIs(result, committed)
+
+    @staticmethod
+    def committed_receipt(snapshot: CheckpointSnapshot) -> CommittedArtifactReceipt:
+        return CommittedArtifactReceipt(
+            state="COMMITTED",
+            snapshot_checksum=snapshot.snapshot_checksum,
+            artifact_name=f"run-{snapshot.checkpoint_name}",
+            version="v1",
+            digest="wandb-digest",
+            commit_hash="wandb-commit",
+        )
+
+    def test_verified_retirement_is_disabled_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = create_checkpoint(root, 80)
+            snapshot = CheckpointSnapshot.capture(checkpoint)
+            removed = []
+            policy = VerifiedCheckpointRetirement(
+                checkpoint_root=root,
+                minimum_local_checkpoints=0,
+                remove_checkpoint=removed.append,
+            )
+
+            results = policy.consider(snapshot, self.committed_receipt(snapshot))
+
+            self.assertEqual(results[-1].status, "retained")
+            self.assertEqual(results[-1].reason, "verified checkpoint retirement is disabled")
+            self.assertEqual(removed, [])
+            self.assertTrue(checkpoint.exists())
+
+    def test_verified_retirement_requires_committed_matching_receipt_and_unchanged_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = create_checkpoint(root, 81)
+            snapshot = CheckpointSnapshot.capture(checkpoint)
+            removed = []
+            policy = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=root,
+                minimum_local_checkpoints=0,
+                remove_checkpoint=removed.append,
+            )
+
+            pending = CommittedArtifactReceipt(
+                state="PENDING",
+                snapshot_checksum=snapshot.snapshot_checksum,
+            )
+            self.assertIn("not committed", policy.consider(snapshot, pending)[-1].reason)
+            mismatched = CommittedArtifactReceipt(state="COMMITTED", snapshot_checksum="wrong")
+            self.assertIn("checksum", policy.consider(snapshot, mismatched)[-1].reason)
+            (checkpoint / "adapter_model.safetensors").write_bytes(b"mutated")
+            self.assertIn("changed", policy.consider(snapshot, self.committed_receipt(snapshot))[-1].reason)
+            self.assertEqual(removed, [])
+            self.assertTrue(checkpoint.exists())
+
+    def test_verified_retirement_preserves_newest_minimum_and_retires_older_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            older = create_checkpoint(root, 90)
+            older_snapshot = CheckpointSnapshot.capture(older)
+            removed = []
+
+            def remove(path):
+                removed.append(Path(path).name)
+                shutil.rmtree(path)
+
+            policy = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=root,
+                minimum_local_checkpoints=1,
+                remove_checkpoint=remove,
+            )
+            self.assertEqual(
+                policy.consider(older_snapshot, self.committed_receipt(older_snapshot))[-1].reason,
+                "minimum local checkpoint retention",
+            )
+
+            newest = create_checkpoint(root, 91)
+            newest_snapshot = CheckpointSnapshot.capture(newest)
+            results = policy.consider(newest_snapshot, self.committed_receipt(newest_snapshot))
+
+            self.assertIn("checkpoint-90", removed)
+            self.assertFalse(older.exists())
+            self.assertTrue(newest.exists())
+            self.assertTrue(any(result.status == "retired" for result in results))
+
+    def test_verified_retirement_refuses_active_resume_and_outstanding_readers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = create_checkpoint(root, 100)
+            snapshot = CheckpointSnapshot.capture(checkpoint)
+            receipt = self.committed_receipt(snapshot)
+            removed = []
+            active_resume = {"value": checkpoint.name}
+            readers = {"active": False}
+            policy = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=root,
+                minimum_local_checkpoints=0,
+                active_resume_checkpoint=lambda: active_resume["value"],
+                has_outstanding_readers=lambda _path: readers["active"],
+                remove_checkpoint=removed.append,
+            )
+
+            self.assertEqual(policy.consider(snapshot, receipt)[-1].reason, "checkpoint is active for resume")
+            active_resume["value"] = None
+            readers["active"] = True
+            self.assertEqual(policy.sweep()[-1].reason, "checkpoint has outstanding readers")
+            readers["active"] = False
+            active_resume["value"] = "latest"
+            self.assertEqual(policy.sweep()[-1].reason, "active resume checkpoint is unresolved")
+            self.assertEqual(removed, [])
+            self.assertTrue(checkpoint.exists())
+
+    def test_manager_records_retirement_status_but_removal_failure_retains_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = create_checkpoint(root, 110)
+            policy = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=root,
+                minimum_local_checkpoints=0,
+                remove_checkpoint=lambda _path: (_ for _ in ()).throw(OSError("busy")),
+            )
+            manager = ArtifactUploadManager(
+                lambda snapshot: self.committed_receipt(snapshot),
+                is_main_process=True,
+                retirement_policy=policy,
+            )
+            job_id = manager.submit(checkpoint)
+            manager.close(drain=True, raise_errors=False)
+            status = manager.poll(job_id, raise_errors=False)
+
+            self.assertEqual(status.status, "succeeded")
+            self.assertEqual(status.retirement_status, "retained")
+            self.assertIn("removal failed", status.retirement_reason)
+            self.assertTrue(checkpoint.exists())
+
+    def test_interrupted_manager_disables_retirement_even_if_active_upload_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = create_checkpoint(root, 120)
+            started = threading.Event()
+            release = threading.Event()
+
+            def upload(snapshot):
+                started.set()
+                release.wait(timeout=5)
+                return self.committed_receipt(snapshot)
+
+            policy = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=root,
+                minimum_local_checkpoints=0,
+                remove_checkpoint=shutil.rmtree,
+            )
+            manager = ArtifactUploadManager(
+                upload,
+                is_main_process=True,
+                retirement_policy=policy,
+            )
+            manager.submit(checkpoint)
+            self.assertTrue(started.wait(timeout=2))
+            manager.close(drain=False, timeout=0.01, raise_errors=False)
+            release.set()
+            manager.close(drain=False, timeout=2, raise_errors=False)
+
+            self.assertTrue(checkpoint.exists())
+
+    def test_wandb_uploader_returns_commit_evidence_only_for_committed_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = CheckpointSnapshot.capture(create_checkpoint(Path(directory), 121))
+            committed = SimpleNamespace(
+                state="COMMITTED",
+                name="run-checkpoint-121",
+                version="v3",
+                digest="digest",
+                commit_hash="commit",
+            )
+            pending = SimpleNamespace(wait=MagicMock(return_value=committed))
+            result = WandbCheckpointUploader(
+                FakeWandb(),
+                SimpleNamespace(log_artifact=MagicMock(return_value=pending)),
+                artifact_prefix="run",
+            )(snapshot)
+
+            self.assertIsInstance(result, CommittedArtifactReceipt)
+            self.assertTrue(result.committed)
+            self.assertEqual(result.snapshot_checksum, snapshot.snapshot_checksum)
+            self.assertEqual(result.commit_hash, "commit")
 
 
 if __name__ == "__main__":

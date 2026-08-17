@@ -163,6 +163,166 @@ class CheckpointSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class CommittedArtifactReceipt:
+    """Remote commit evidence bound to one immutable checkpoint snapshot."""
+
+    state: str
+    snapshot_checksum: str
+    artifact_name: Optional[str] = None
+    version: Optional[str] = None
+    digest: Optional[str] = None
+    commit_hash: Optional[str] = None
+
+    @property
+    def committed(self) -> bool:
+        return str(self.state).upper() == "COMMITTED"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRetirementResult:
+    snapshot_checksum: str
+    checkpoint_path: str
+    status: str
+    reason: str
+
+
+class VerifiedCheckpointRetirement:
+    """Retire only remotely committed, locally unchanged, unreferenced checkpoints."""
+
+    def __init__(
+        self,
+        *,
+        checkpoint_root: str | Path,
+        minimum_local_checkpoints: int,
+        remove_checkpoint: Callable[[Path], None],
+        enabled: bool = False,
+        active_resume_checkpoint: Optional[Callable[[], Optional[str]]] = None,
+        has_outstanding_readers: Optional[Callable[[Path], bool]] = None,
+    ) -> None:
+        if (
+            isinstance(minimum_local_checkpoints, bool)
+            or not isinstance(minimum_local_checkpoints, int)
+            or minimum_local_checkpoints < 0
+        ):
+            raise ValueError("minimum_local_checkpoints must be a non-negative integer")
+        if not callable(remove_checkpoint):
+            raise TypeError("remove_checkpoint must be callable")
+        self.enabled = bool(enabled)
+        self.checkpoint_root = Path(checkpoint_root).expanduser().resolve()
+        self.minimum_local_checkpoints = minimum_local_checkpoints
+        self.remove_checkpoint = remove_checkpoint
+        self.active_resume_checkpoint = active_resume_checkpoint or (lambda: None)
+        self.has_outstanding_readers = has_outstanding_readers or (lambda _path: False)
+        self._candidates: dict[str, tuple[CheckpointSnapshot, CommittedArtifactReceipt]] = {}
+
+    @staticmethod
+    def _result(snapshot: CheckpointSnapshot, status: str, reason: str) -> CheckpointRetirementResult:
+        return CheckpointRetirementResult(
+            snapshot_checksum=snapshot.snapshot_checksum,
+            checkpoint_path=snapshot.checkpoint_path,
+            status=status,
+            reason=reason,
+        )
+
+    def consider(
+        self,
+        snapshot: CheckpointSnapshot,
+        receipt: Any,
+    ) -> tuple[CheckpointRetirementResult, ...]:
+        if not self.enabled:
+            return (self._result(snapshot, "retained", "verified checkpoint retirement is disabled"),)
+        if not isinstance(receipt, CommittedArtifactReceipt) or not receipt.committed:
+            return (self._result(snapshot, "retained", "remote artifact is not committed"),)
+        if receipt.snapshot_checksum != snapshot.snapshot_checksum:
+            return (self._result(snapshot, "retained", "remote artifact snapshot checksum does not match"),)
+        if not snapshot.verify():
+            return (self._result(snapshot, "retained", "checkpoint changed after remote artifact commit"),)
+        self._candidates[snapshot.snapshot_checksum] = (snapshot, receipt)
+        return self.sweep()
+
+    def _completed_checkpoints(self) -> list[Path]:
+        if not self.checkpoint_root.is_dir():
+            return []
+        completed = []
+        for path in self.checkpoint_root.iterdir():
+            if not path.is_dir() or re.fullmatch(r"checkpoint-\d+", path.name) is None:
+                continue
+            if (path / CHECKPOINT_GUARD_FILENAME).is_file() and (path / CHECKPOINT_MANIFEST_FILENAME).is_file():
+                completed.append(path.resolve())
+        return sorted(completed, key=lambda path: int(path.name.split("-", 1)[1]))
+
+    def _active_resume_path(self) -> tuple[Optional[Path], Optional[str]]:
+        try:
+            value = self.active_resume_checkpoint()
+        except Exception:
+            return None, "active resume checkpoint could not be determined"
+        if value in (None, "", "None"):
+            return None, None
+        if str(value).lower() == "latest":
+            return None, "active resume checkpoint is unresolved"
+        path = Path(str(value)).expanduser()
+        if not path.is_absolute():
+            path = self.checkpoint_root / path
+        return path.resolve(), None
+
+    def sweep(self) -> tuple[CheckpointRetirementResult, ...]:
+        if not self.enabled:
+            return ()
+        completed = self._completed_checkpoints()
+        protected = set(completed[-self.minimum_local_checkpoints :]) if self.minimum_local_checkpoints else set()
+        active_resume, resume_error = self._active_resume_path()
+        results = []
+        for checksum, (snapshot, receipt) in sorted(
+            tuple(self._candidates.items()), key=lambda item: item[1][0].step
+        ):
+            path = Path(snapshot.checkpoint_path).resolve()
+            if path.parent != self.checkpoint_root or re.fullmatch(r"checkpoint-\d+", path.name) is None:
+                results.append(self._result(snapshot, "retained", "checkpoint is outside the managed root"))
+                continue
+            if path not in completed or not path.exists():
+                self._candidates.pop(checksum, None)
+                results.append(self._result(snapshot, "retired", "checkpoint is already absent"))
+                continue
+            if path in protected or len(completed) <= self.minimum_local_checkpoints:
+                results.append(self._result(snapshot, "retained", "minimum local checkpoint retention"))
+                continue
+            if resume_error is not None:
+                results.append(self._result(snapshot, "retained", resume_error))
+                continue
+            if active_resume is not None and path == active_resume:
+                results.append(self._result(snapshot, "retained", "checkpoint is active for resume"))
+                continue
+            try:
+                has_readers = bool(self.has_outstanding_readers(path))
+            except Exception:
+                results.append(self._result(snapshot, "retained", "checkpoint readers could not be determined"))
+                continue
+            if has_readers:
+                results.append(self._result(snapshot, "retained", "checkpoint has outstanding readers"))
+                continue
+            if not receipt.committed or receipt.snapshot_checksum != snapshot.snapshot_checksum:
+                results.append(self._result(snapshot, "retained", "remote commit evidence no longer matches"))
+                continue
+            if not snapshot.verify():
+                results.append(self._result(snapshot, "retained", "checkpoint changed after remote artifact commit"))
+                continue
+            try:
+                self.remove_checkpoint(path)
+            except Exception as error:
+                results.append(
+                    self._result(snapshot, "retained", f"checkpoint removal failed: {type(error).__name__}")
+                )
+                continue
+            if path.exists():
+                results.append(self._result(snapshot, "retained", "checkpoint removal did not complete"))
+                continue
+            self._candidates.pop(checksum, None)
+            completed = [item for item in completed if item != path]
+            results.append(self._result(snapshot, "retired", "verified remote artifact and retention policy"))
+        return tuple(results)
+
+
+@dataclass(frozen=True, slots=True)
 class ArtifactUploadStatus:
     job_id: str
     checkpoint_path: str
@@ -172,6 +332,8 @@ class ArtifactUploadStatus:
     error: Optional[str]
     result: Any = None
     snapshot_checksum: Optional[str] = None
+    retirement_status: Optional[str] = None
+    retirement_reason: Optional[str] = None
 
 
 @dataclass(slots=True)
@@ -184,6 +346,8 @@ class _UploadJob:
     error: Optional[str] = None
     result: Any = None
     snapshot_checksum: Optional[str] = None
+    retirement_status: Optional[str] = None
+    retirement_reason: Optional[str] = None
 
     def public(self) -> ArtifactUploadStatus:
         return ArtifactUploadStatus(
@@ -195,6 +359,8 @@ class _UploadJob:
             error=self.error,
             result=self.result,
             snapshot_checksum=self.snapshot_checksum,
+            retirement_status=self.retirement_status,
+            retirement_reason=self.retirement_reason,
         )
 
 
@@ -210,6 +376,7 @@ class ArtifactUploadManager:
         retries: int = 2,
         retry_delay_seconds: float = 1.0,
         journal_path: str | Path | None = None,
+        retirement_policy: Optional[VerifiedCheckpointRetirement] = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if isinstance(queue_size, bool) or not isinstance(queue_size, int) or queue_size <= 0:
@@ -224,6 +391,8 @@ class ArtifactUploadManager:
         self.retries = retries
         self.retry_delay_seconds = float(retry_delay_seconds)
         self.journal_path = Path(journal_path).expanduser() if journal_path else None
+        self.retirement_policy = retirement_policy
+        self._allow_retirement = retirement_policy is not None
         self.sleep = sleep
         self.last_error: Optional[str] = None
         self._jobs: dict[str, _UploadJob] = {}
@@ -267,6 +436,8 @@ class ArtifactUploadManager:
                     "attempts": job.attempts,
                     "error": job.error,
                     "snapshot_checksum": job.snapshot_checksum,
+                    "retirement_status": job.retirement_status,
+                    "retirement_reason": job.retirement_reason,
                     "result": job.result if isinstance(job.result, (str, int, float, bool, type(None))) else repr(job.result),
                 }
                 for job in self._jobs.values()
@@ -311,8 +482,24 @@ class ArtifactUploadManager:
                 error=item.get("error"),
                 result=item.get("result"),
                 snapshot_checksum=item.get("snapshot_checksum"),
+                retirement_status=item.get("retirement_status"),
+                retirement_reason=item.get("retirement_reason"),
             )
         return resume_ids
+
+    def _apply_retirement_results(self, results: tuple[CheckpointRetirementResult, ...]) -> None:
+        if not results:
+            return
+        with self._lock:
+            by_checksum = {
+                job.snapshot_checksum: job for job in self._jobs.values() if job.snapshot_checksum is not None
+            }
+            for result in results:
+                job = by_checksum.get(result.snapshot_checksum)
+                if job is not None:
+                    job.retirement_status = result.status
+                    job.retirement_reason = result.reason
+            self._persist_journal()
 
     def submit(self, checkpoint_path: str | Path, *, step: Optional[int] = None) -> Optional[str]:
         if not self.is_main_process or not self._accepting:
@@ -394,6 +581,11 @@ class ArtifactUploadManager:
                         job.error = None
                         job.result = result
                         self._persist_journal()
+                    with self._lock:
+                        retirement_allowed = self._allow_retirement
+                    if self.retirement_policy is not None and retirement_allowed:
+                        retirement_results = self.retirement_policy.consider(snapshot, result)
+                        self._apply_retirement_results(retirement_results)
                     break
             finally:
                 self._queue.task_done()
@@ -438,6 +630,9 @@ class ArtifactUploadManager:
     ):
         if not self.is_main_process:
             return ()
+        if not drain:
+            with self._lock:
+                self._allow_retirement = False
         self._accepting = False
         if not drain:
             while True:
@@ -463,6 +658,8 @@ class ArtifactUploadManager:
             self._worker.join(timeout=timeout)
         if self._worker is None or not self._worker.is_alive():
             self._closed = True
+        if drain and self.retirement_policy is not None and self._allow_retirement:
+            self._apply_retirement_results(self.retirement_policy.sweep())
         results = self.poll(raise_errors=False)
         if raise_errors:
             failed = next((result for result in results if result.status == "failed"), None)
@@ -511,8 +708,31 @@ class WandbCheckpointUploader:
         wait_for_commit = getattr(pending, "wait", None)
         if callable(wait_for_commit):
             committed = wait_for_commit()
-            return committed if committed is not None else pending
-        return pending
+            remote = committed if committed is not None else pending
+        else:
+            remote = pending
+        try:
+            state = str(getattr(remote, "state", "")).upper()
+        except Exception:
+            return remote
+        if state != "COMMITTED":
+            return remote
+
+        def _optional_remote_value(name: str) -> Optional[str]:
+            try:
+                value = getattr(remote, name, None)
+            except Exception:
+                return None
+            return str(value) if value not in (None, "") else None
+
+        return CommittedArtifactReceipt(
+            state=state,
+            snapshot_checksum=snapshot.snapshot_checksum,
+            artifact_name=_optional_remote_value("name"),
+            version=_optional_remote_value("version"),
+            digest=_optional_remote_value("digest"),
+            commit_hash=_optional_remote_value("commit_hash"),
+        )
 
 
 __all__ = [
@@ -520,7 +740,10 @@ __all__ = [
     "ArtifactUploadManager",
     "ArtifactUploadStatus",
     "CheckpointFile",
+    "CheckpointRetirementResult",
     "CheckpointSnapshot",
+    "CommittedArtifactReceipt",
     "IncompleteCheckpointError",
+    "VerifiedCheckpointRetirement",
     "WandbCheckpointUploader",
 ]

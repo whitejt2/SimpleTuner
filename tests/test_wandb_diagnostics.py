@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from PIL import Image
 
@@ -458,6 +458,56 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
             retries=4,
             retry_delay_seconds=0.5,
             journal_path=Path("/tmp/output/.wandb-checkpoint-artifacts.json"),
+        )
+
+    def test_trainer_builds_opt_in_retirement_with_resume_and_reader_guards(self):
+        trainer = object.__new__(Trainer)
+        trainer.accelerator = SimpleNamespace(is_main_process=True)
+        trainer.config = SimpleNamespace(
+            wandb_artifact_upload_checkpoints=True,
+            wandb_artifact_delete_local_after_upload=True,
+            wandb_artifact_minimum_local_checkpoints=2,
+            output_dir="/tmp/output",
+            tracker_run_name="diagnostic-run",
+            resume_from_checkpoint=None,
+        )
+        trainer.wandb_artifact_manager = None
+        trainer._hub_upload_futures = []
+        trainer.should_abort = False
+        trainer.checkpoint_state_remove = MagicMock()
+        sink = MagicMock()
+        sink.create_checkpoint_uploader.return_value = "uploader"
+        trainer._ensure_wandb_diagnostics_sink = MagicMock(return_value=sink)
+        retirement = MagicMock()
+
+        with (
+            patch(
+                "simpletuner.helpers.training.trainer.VerifiedCheckpointRetirement",
+                return_value=retirement,
+            ) as retirement_factory,
+            patch("simpletuner.helpers.training.trainer.ArtifactUploadManager") as manager_factory,
+        ):
+            trainer._ensure_wandb_artifact_manager()
+
+        retirement_factory.assert_called_once_with(
+            enabled=True,
+            checkpoint_root=Path("/tmp/output"),
+            minimum_local_checkpoints=2,
+            active_resume_checkpoint=ANY,
+            has_outstanding_readers=ANY,
+            remove_checkpoint=ANY,
+        )
+        remove = retirement_factory.call_args.kwargs["remove_checkpoint"]
+        remove(Path("/tmp/output/checkpoint-12"))
+        trainer.checkpoint_state_remove.assert_called_once_with("/tmp/output", "checkpoint-12")
+        manager_factory.assert_called_once_with(
+            "uploader",
+            is_main_process=True,
+            queue_size=2,
+            retries=2,
+            retry_delay_seconds=1.0,
+            journal_path=Path("/tmp/output/.wandb-checkpoint-artifacts.json"),
+            retirement_policy=retirement,
         )
 
     def test_trainer_submits_only_completed_standard_checkpoints_after_assets(self):

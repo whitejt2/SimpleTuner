@@ -102,7 +102,11 @@ from simpletuner.helpers.training.script_runner import run_hook_script
 from simpletuner.helpers.training.sdnq_compile import configure_sdnq_compile_mode
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.validation import Validation, prepare_validation_prompt_list
-from simpletuner.helpers.training.wandb_artifacts import ArtifactUploadError, ArtifactUploadManager
+from simpletuner.helpers.training.wandb_artifacts import (
+    ArtifactUploadError,
+    ArtifactUploadManager,
+    VerifiedCheckpointRetirement,
+)
 from simpletuner.helpers.training.wandb_diagnostics import (
     WandbDiagnosticsSink,
     log_non_wandb_trackers,
@@ -617,16 +621,40 @@ class Trainer:
         )
         uploader = sink.create_checkpoint_uploader(artifact_prefix)
         output_dir = Path(getattr(self.config, "output_dir", "."))
-        manager = ArtifactUploadManager(
-            uploader,
-            is_main_process=True,
-            queue_size=int(getattr(self.config, "wandb_artifact_queue_size", 2) or 2),
-            retries=int(getattr(self.config, "wandb_artifact_retries", 2) or 0),
-            retry_delay_seconds=float(
+        manager_kwargs = {
+            "is_main_process": True,
+            "queue_size": int(getattr(self.config, "wandb_artifact_queue_size", 2) or 2),
+            "retries": int(getattr(self.config, "wandb_artifact_retries", 2) or 0),
+            "retry_delay_seconds": float(
                 getattr(self.config, "wandb_artifact_retry_delay_seconds", 1.0) or 0.0
             ),
-            journal_path=output_dir / ".wandb-checkpoint-artifacts.json",
-        )
+            "journal_path": output_dir / ".wandb-checkpoint-artifacts.json",
+        }
+        if bool(getattr(self.config, "wandb_artifact_delete_local_after_upload", False)):
+            minimum_local = getattr(self.config, "wandb_artifact_minimum_local_checkpoints", 1)
+            if minimum_local is None:
+                minimum_local = 1
+
+            def _active_resume_checkpoint():
+                return getattr(self.config, "resume_from_checkpoint", None)
+
+            def _has_outstanding_readers(_checkpoint_path: Path) -> bool:
+                if bool(getattr(self, "should_abort", False)):
+                    return True
+                return any(not future.done() for _description, future in self._hub_upload_futures)
+
+            def _remove_checkpoint(checkpoint_path: Path) -> None:
+                self.checkpoint_state_remove(str(output_dir), checkpoint_path.name)
+
+            manager_kwargs["retirement_policy"] = VerifiedCheckpointRetirement(
+                enabled=True,
+                checkpoint_root=output_dir,
+                minimum_local_checkpoints=int(minimum_local),
+                active_resume_checkpoint=_active_resume_checkpoint,
+                has_outstanding_readers=_has_outstanding_readers,
+                remove_checkpoint=_remove_checkpoint,
+            )
+        manager = ArtifactUploadManager(uploader, **manager_kwargs)
         self.wandb_artifact_manager = manager
         return manager
 
