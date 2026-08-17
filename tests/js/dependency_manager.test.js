@@ -401,6 +401,48 @@ describe('DependencyManager', () => {
 
             expect(tasks.every((task) => !task.disabled)).toBe(true);
         });
+
+        test('replaces detached field state when HTMX mounts controls with new values', () => {
+            manager.loadMetadata({
+                fields: {
+                    sapiens2_dense_anchor_enabled: { section: 'loss' },
+                    sapiens2_dense_anchor_tasks: {
+                        section: 'loss',
+                        dependencies: [
+                            { field: 'sapiens2_dense_anchor_enabled', operator: 'equals', value: true },
+                        ],
+                    },
+                },
+            });
+            const render = (enabled) => {
+                const root = document.createElement('div');
+                root.innerHTML = `
+                    <input type="checkbox" name="sapiens2_dense_anchor_enabled" ${enabled ? 'checked' : ''}>
+                    <div class="mb-3">
+                        <input type="checkbox" name="sapiens2_dense_anchor_tasks" value="pose">
+                        <input type="checkbox" name="sapiens2_dense_anchor_tasks" value="seg">
+                        <input type="checkbox" name="sapiens2_dense_anchor_tasks" value="normal">
+                        <input type="checkbox" name="sapiens2_dense_anchor_tasks" value="pointmap">
+                        <input type="checkbox" name="sapiens2_dense_anchor_tasks" value="matting">
+                    </div>
+                `;
+                document.body.appendChild(root);
+                manager.initializeFieldsInContainer(root);
+                return root;
+            };
+
+            const oldRoot = render(false);
+            expect(Array.from(oldRoot.querySelectorAll('[name="sapiens2_dense_anchor_tasks"]'))
+                .every((task) => task.disabled)).toBe(true);
+            oldRoot.remove();
+
+            const newRoot = render(true);
+            const newTasks = Array.from(newRoot.querySelectorAll('[name="sapiens2_dense_anchor_tasks"]'));
+
+            expect(manager.fieldStates.get('sapiens2_dense_anchor_enabled').value).toBe(true);
+            expect(newTasks.every((task) => !task.disabled)).toBe(true);
+            expect(manager.fieldStates.get('sapiens2_dense_anchor_tasks').elements).toEqual(newTasks);
+        });
     });
 
     describe('fieldChanged', () => {

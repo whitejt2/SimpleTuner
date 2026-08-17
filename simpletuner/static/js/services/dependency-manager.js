@@ -85,6 +85,20 @@ class DependencyManager {
         // control so dependency visibility/enabled state is applied to the group.
         let state = this.fieldStates.get(fieldName);
         if (state) {
+            const connectedElements = (state.elements || [state.element]).filter(
+                (registeredElement) => registeredElement.isConnected,
+            );
+            if (connectedElements.length === 0) {
+                // HTMX removed the prior render. Its value and controls must not
+                // leak into the newly mounted tab/configuration.
+                this.fieldStates.delete(fieldName);
+                state = null;
+            } else {
+                state.elements = connectedElements;
+                state.element = connectedElements[0];
+            }
+        }
+        if (state) {
             state.elements = state.elements || [state.element];
             if (!state.elements.includes(element)) {
                 state.elements.push(element);
