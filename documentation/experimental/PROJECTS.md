@@ -93,9 +93,17 @@ W&B and other configured trackers. See [the dataloader guide](../DATALOADER.md#s
 
 ### LoRA Weight Noise
 
-Deterministic post-step noise applied only to selected trainable adapter
-parameters. The maintained Krea preset exposes this option but does not enable
-it automatically.
+Deterministic post-step Gaussian noise applied only to selected trainable PEFT
+or LyCORIS adapter parameters. Relative and absolute modes support constant,
+linear, and cosine sigma schedules, bounded start/stop steps, and module-name
+exclusions. The noise stream is keyed by training seed, completed optimizer
+step, and parameter name; on exact resume the saved step is not perturbed a
+second time. EMA updates happen before noising, while checkpoints contain the
+actual noised training weights. Tracker diagnostics report applied sigma,
+noise norm, tensor count, and parameter count. Legacy `weight_noise_*` CLI
+flags from the prototype remain aliases for the canonical
+`lora_weight_noise_*` controls. The maintained Krea preset exposes the option
+but does not enable it automatically.
 
 ## Privacy and ownership
 

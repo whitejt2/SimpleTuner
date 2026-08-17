@@ -2547,6 +2547,29 @@ options:
   --lora_dropout LORA_DROPOUT
                         LoRA dropout randomly ignores neurons during training.
                         This can help prevent overfitting.
+  --lora_weight_noise_enabled [LORA_WEIGHT_NOISE_ENABLED]
+                        Apply deterministic post-step Gaussian noise only to
+                        trainable LoRA or LyCORIS adapter parameters.
+  --lora_weight_noise_mode {relative,absolute}
+                        Scale noise relative to each tensor RMS or use an
+                        absolute sigma.
+  --lora_weight_noise_sigma LORA_WEIGHT_NOISE_SIGMA
+                        Starting sigma (default: 0.0125).
+  --lora_weight_noise_sigma_end LORA_WEIGHT_NOISE_SIGMA_END
+                        Ending sigma for linear or cosine schedules.
+  --lora_weight_noise_schedule {constant,linear,cosine}
+                        Sigma schedule across the configured step window.
+  --lora_weight_noise_start_step LORA_WEIGHT_NOISE_START_STEP
+                        First completed optimizer step eligible for noising.
+  --lora_weight_noise_end_step LORA_WEIGHT_NOISE_END_STEP
+                        Last eligible step; zero means no early stop.
+  --lora_weight_noise_exclusions LORA_WEIGHT_NOISE_EXCLUSIONS
+                        JSON array or comma-separated adapter-name glob
+                        patterns to exclude.
+  --lora_weight_noise_seed LORA_WEIGHT_NOISE_SEED
+                        Dedicated seed; unset inherits the training seed.
+  --lora_weight_noise_log_every LORA_WEIGHT_NOISE_LOG_EVERY
+                        Diagnostic cadence; zero disables metrics only.
   --lora_init_type {default,gaussian,loftq,olora,pissa}
                         The initialization type for the LoRA model
   --peft_lora_mode {standard,singlora}

@@ -150,6 +150,213 @@ def register_lora_fields(registry: "FieldRegistry") -> None:
         )
     )
 
+    weight_noise_enabled = [
+        FieldDependency(field="model_type", value="lora"),
+        FieldDependency(field="lora_weight_noise_enabled", operator="equals", value=True),
+    ]
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_enabled",
+            arg_name="--lora_weight_noise_enabled",
+            aliases=["--weight_noise_enabled"],
+            ui_label="LoRA Weight Noise",
+            field_type=FieldType.CHECKBOX,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value=False,
+            dependencies=[FieldDependency(field="model_type", value="lora")],
+            help_text=(
+                "Apply deterministic Gaussian noise only to trainable adapter weights after completed optimizer steps."
+            ),
+            tooltip=(
+                "Disabled by default. Noise is applied after EMA and keyed by seed, step, and parameter name "
+                "for exact resume behavior."
+            ),
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.1,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_mode",
+            arg_name="--lora_weight_noise_mode",
+            aliases=["--weight_noise_mode"],
+            ui_label="Weight Noise Mode",
+            field_type=FieldType.SELECT,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value="relative",
+            choices=[
+                {"value": "relative", "label": "Relative to tensor RMS"},
+                {"value": "absolute", "label": "Absolute sigma"},
+            ],
+            dependencies=weight_noise_enabled,
+            help_text="Relative mode scales sigma by each adapter tensor's RMS; absolute mode uses sigma directly.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.2,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_sigma",
+            arg_name="--lora_weight_noise_sigma",
+            aliases=["--weight_noise_sigma"],
+            ui_label="Starting Weight Noise Sigma",
+            field_type=FieldType.NUMBER,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value=0.0125,
+            validation_rules=[
+                ValidationRule(
+                    ValidationRuleType.MIN,
+                    value=0.0,
+                    message="Weight noise sigma must be non-negative",
+                )
+            ],
+            dependencies=weight_noise_enabled,
+            help_text="Initial noise scale. In relative mode, 0.0125 is 1.25% of each tensor's RMS.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.3,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_sigma_end",
+            arg_name="--lora_weight_noise_sigma_end",
+            aliases=["--weight_noise_sigma_end"],
+            ui_label="Ending Weight Noise Sigma",
+            field_type=FieldType.NUMBER,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value=None,
+            validation_rules=[
+                ValidationRule(
+                    ValidationRuleType.MIN,
+                    value=0.0,
+                    message="Ending weight noise sigma must be non-negative",
+                )
+            ],
+            dependencies=weight_noise_enabled,
+            help_text="Final sigma for linear or cosine scheduling. Leave empty to keep the starting sigma.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.4,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_schedule",
+            arg_name="--lora_weight_noise_schedule",
+            aliases=["--weight_noise_schedule"],
+            ui_label="Weight Noise Schedule",
+            field_type=FieldType.SELECT,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value="constant",
+            choices=[
+                {"value": "constant", "label": "Constant"},
+                {"value": "linear", "label": "Linear"},
+                {"value": "cosine", "label": "Cosine"},
+            ],
+            dependencies=weight_noise_enabled,
+            help_text="Schedule sigma between the configured start and end steps.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.5,
+        )
+    )
+    for name, label, default, order, help_text in (
+        (
+            "lora_weight_noise_start_step",
+            "Weight Noise Start Step",
+            1,
+            4.6,
+            "First completed optimizer step eligible for noising.",
+        ),
+        (
+            "lora_weight_noise_end_step",
+            "Weight Noise End Step",
+            0,
+            4.7,
+            "Last eligible optimizer step; zero means no early stop.",
+        ),
+        (
+            "lora_weight_noise_log_every",
+            "Weight Noise Log Every",
+            1,
+            4.8,
+            "W&B/tracker diagnostic cadence; zero disables metrics but not noising.",
+        ),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                aliases=(
+                    [f"--{name.removeprefix('lora_')}"]
+                    if name != "lora_weight_noise_log_every"
+                    else ["--weight_noise_log_every"]
+                ),
+                ui_label=label,
+                field_type=FieldType.NUMBER,
+                tab="model",
+                section="lora_config",
+                subsection="advanced",
+                default_value=default,
+                validation_rules=[
+                    ValidationRule(
+                        ValidationRuleType.MIN,
+                        value=0,
+                        message=f"{label} must be non-negative",
+                    )
+                ],
+                dependencies=weight_noise_enabled,
+                help_text=help_text,
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+            )
+        )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_exclusions",
+            arg_name="--lora_weight_noise_exclusions",
+            aliases=["--weight_noise_exclusions"],
+            ui_label="Weight Noise Module Exclusions",
+            field_type=FieldType.TEXT,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value="",
+            placeholder='["*to_k*", "*norm*"]',
+            dependencies=weight_noise_enabled,
+            help_text=(
+                "JSON array or comma-separated glob patterns for adapter parameter names that must never be noised."
+            ),
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.9,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="lora_weight_noise_seed",
+            arg_name="--lora_weight_noise_seed",
+            aliases=["--weight_noise_seed"],
+            ui_label="Weight Noise Seed",
+            field_type=FieldType.NUMBER,
+            tab="model",
+            section="lora_config",
+            subsection="advanced",
+            default_value=None,
+            dependencies=weight_noise_enabled,
+            help_text="Dedicated deterministic seed. Leave empty to inherit the training seed.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=5.0,
+        )
+    )
+
     # LoRA Init Type
     registry._add_field(
         ConfigField(

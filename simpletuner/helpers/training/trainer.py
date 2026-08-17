@@ -102,6 +102,12 @@ from simpletuner.helpers.training.script_runner import run_hook_script
 from simpletuner.helpers.training.sdnq_compile import configure_sdnq_compile_mode
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.validation import Validation, prepare_validation_prompt_list
+from simpletuner.helpers.training.weight_noise import (
+    WeightNoiseConfig,
+    WeightNoiseInjector,
+    select_adapter_parameters,
+    validate_weight_noise_configuration,
+)
 from simpletuner.helpers.training.wandb_artifacts import (
     ArtifactUploadError,
     ArtifactUploadManager,
@@ -282,6 +288,9 @@ class Trainer:
     _wandb_run_artifacts_uploaded = False
     _wandb_reported_artifact_failures = None
     _cleanup_invoked = False
+    weight_noise_injector = None
+    _weight_noise_named_parameters = None
+    _weight_noise_parameter_signature = None
 
     def __init__(
         self,
@@ -316,6 +325,9 @@ class Trainer:
         self.ema_model = None
         self.job_id = job_id
         self._cleanup_invoked = False
+        self.weight_noise_injector = None
+        self._weight_noise_named_parameters = None
+        self._weight_noise_parameter_signature = None
         self.sidecar_optimizer = None
         self.sidecar_lr_scheduler = None
         self.sidecar_lr = None
@@ -338,6 +350,9 @@ class Trainer:
         except Exception as e:
             self._send_webhook_msg(f"Error: {e}", message_level="critical")
             raise e
+
+        if getattr(self, "config", None) is not None:
+            validate_weight_noise_configuration(self.config)
 
         if getattr(self, "config", None) is not None:
             logger.info(
@@ -3913,6 +3928,78 @@ class Trainer:
             if self.config.lora_type == "lycoris":
                 return self.lycoris_wrapped_network.parameters()
         return [param for param in self.model.get_trained_component(unwrap_model=False).parameters() if param.requires_grad]
+
+    def _named_lora_weight_noise_parameters(self, settings: WeightNoiseConfig):
+        signature = (
+            str(getattr(self.config, "lora_type", "standard")).lower(),
+            settings.exclusions,
+            bool(getattr(self.config, "train_text_encoder", False)),
+        )
+        if (
+            self._weight_noise_named_parameters is not None
+            and self._weight_noise_parameter_signature == signature
+        ):
+            return self._weight_noise_named_parameters
+
+        lora_type = signature[0]
+        if lora_type == "lycoris":
+            network = getattr(self, "lycoris_wrapped_network", None)
+            if network is None:
+                raise RuntimeError("LoRA weight noise is enabled, but the LyCORIS network is not initialized")
+            selected = select_adapter_parameters(
+                ((f"lycoris_network.{name}", parameter) for name, parameter in network.named_parameters()),
+                exclusions=settings.exclusions,
+                all_trainable_are_adapters=True,
+            )
+        else:
+            component = self.model.get_trained_component(unwrap_model=False)
+            selected = select_adapter_parameters(
+                ((f"denoiser.{name}", parameter) for name, parameter in component.named_parameters()),
+                exclusions=settings.exclusions,
+            )
+            if getattr(self.config, "train_text_encoder", False):
+                for index, text_encoder in enumerate(getattr(self.model, "text_encoders", ())):
+                    if text_encoder is None:
+                        continue
+                    selected.extend(
+                        select_adapter_parameters(
+                            (
+                                (f"text_encoder_{index + 1}.{name}", parameter)
+                                for name, parameter in text_encoder.named_parameters()
+                            ),
+                            exclusions=settings.exclusions,
+                        )
+                    )
+                selected = sorted(
+                    {id(parameter): (name, parameter) for name, parameter in selected}.values(),
+                    key=lambda item: item[0],
+                )
+
+        if not selected:
+            raise RuntimeError(
+                "LoRA weight noise is enabled, but no eligible trainable adapter parameters remain after filtering"
+            )
+        self._weight_noise_named_parameters = selected
+        self._weight_noise_parameter_signature = signature
+        return selected
+
+    def _apply_lora_weight_noise(self) -> dict[str, float]:
+        if getattr(self.config, "model_type", None) != "lora":
+            return {}
+        settings = WeightNoiseConfig.from_config(self.config)
+        if not settings.enabled:
+            return {}
+        if self.weight_noise_injector is None or self.weight_noise_injector.config != settings:
+            self.weight_noise_injector = WeightNoiseInjector(settings)
+            self._weight_noise_named_parameters = None
+            self._weight_noise_parameter_signature = None
+        step = int(self.state.get("global_step", 0))
+        resume_step = int(self.state.get("global_resume_step", 0))
+        return self.weight_noise_injector.inject(
+            self._named_lora_weight_noise_parameters(settings),
+            step=step,
+            resume_step=resume_step,
+        )
 
     def _get_slider_tuner_layers(self):
         """Return cached list of (id, module) for BaseTunerLayer modules that have scaling dicts."""
@@ -7588,6 +7675,10 @@ class Trainer:
                             wandb_logs["ema_decay_value"] = self.ema_model.get_decay()
                             ema_decay_value = wandb_logs["ema_decay_value"]
                         self.accelerator.wait_for_everyone()
+
+                    weight_noise_metrics = self._apply_lora_weight_noise()
+                    if weight_noise_metrics:
+                        wandb_logs.update(weight_noise_metrics)
 
                     # Log scatter plot to wandb
                     if wandb_requested(self.config.report_to) and self.accelerator.is_main_process:

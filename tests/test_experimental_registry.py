@@ -72,7 +72,7 @@ class ExperimentalRegistryTests(unittest.TestCase):
                     )
                 )
                 self.assertRegex(feature.issue_url, r"^https://github\.com/whitejt2/SimpleTuner/issues/\d+$")
-                self.assertIn(feature.canonical_tab, {"training", "datasets", "publishing"})
+                self.assertIn(feature.canonical_tab, {"model", "training", "datasets", "publishing"})
                 self.assertTrue(feature.canonical_anchor.startswith("#"))
 
     def test_registry_metadata_contains_no_embedded_configuration_values(self):
