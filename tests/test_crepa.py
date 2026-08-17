@@ -1,6 +1,7 @@
 import math
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 import torch
@@ -14,6 +15,7 @@ from simpletuner.helpers.training.crepa import (
     UrepaRegularizer,
 )
 from simpletuner.helpers.training.ema import EMAModel
+from simpletuner.helpers.training.vision_providers import VisionProviderRegistry
 from simpletuner.helpers.utils.hidden_state_buffer import UNetMidBlockCapture
 
 
@@ -44,6 +46,59 @@ class _DummyEncoder(torch.nn.Module):
         bt = x.shape[0]
         tokens = torch.ones(bt, 2, 4, device=x.device, dtype=x.dtype)
         return {"x_norm_patchtokens": tokens}
+
+
+class _DummyVisionProvider:
+    def __init__(self, *, hidden_size=4, token_count=1, fill_value=1.0, load_error=None, forward_error=None):
+        self.spec = None
+        self.hidden_size = hidden_size
+        self.token_count = token_count
+        self.image_size = 8
+        self.dtype = torch.float32
+        self.fill_value = fill_value
+        self.load_error = load_error
+        self.forward_error = forward_error
+        self.load_calls = 0
+        self.preprocess_calls = 0
+        self.forward_calls = 0
+        self.close_calls = 0
+
+    def load(self):
+        self.load_calls += 1
+        if self.load_error is not None:
+            raise self.load_error
+        return self
+
+    def preprocess(self, images):
+        self.preprocess_calls += 1
+        return images.to(dtype=self.dtype)
+
+    def forward_features(self, images):
+        self.forward_calls += 1
+        if self.forward_error is not None:
+            raise self.forward_error
+        return torch.full(
+            (images.shape[0], self.token_count, self.hidden_size),
+            self.fill_value,
+            device=images.device,
+            dtype=images.dtype,
+        )
+
+    def close(self):
+        self.close_calls += 1
+
+
+def _provider_registry(provider, name="radio"):
+    registry = VisionProviderRegistry()
+
+    def factory(spec, **kwargs):
+        provider.spec = spec
+        provider.image_size = kwargs["image_size"]
+        provider.dtype = kwargs["dtype"]
+        return provider
+
+    registry.register(name, factory)
+    return registry
 
 
 class _DummyQwenProcessor:
@@ -129,7 +184,7 @@ class CrepaDecodeTests(unittest.TestCase):
         )
         accelerator = SimpleNamespace(device=torch.device("cpu"))
         reg = CrepaRegularizer(config, accelerator, hidden_size=8)
-        reg.encoder = _DummyEncoder(dtype=torch.float32)
+        reg.vision_provider = _DummyVisionProvider(hidden_size=4, token_count=2)
         reg.encoder_dim = 4
         reg.projector = torch.nn.Identity()
 
@@ -153,8 +208,6 @@ class CrepaDecodeTests(unittest.TestCase):
         )
         accelerator = SimpleNamespace(device=torch.device("cpu"))
         reg = CrepaRegularizer(config, accelerator, hidden_size=4)
-        reg.encoder = _DummyEncoder(dtype=torch.float32)
-        reg.encoder_dim = 4
         reg.projector = torch.nn.Sequential(torch.nn.LayerNorm(4), torch.nn.Linear(4, 4))
         reg.projector = reg.projector.to(dtype=torch.float32)
 
@@ -208,7 +261,7 @@ class CrepaQwenVLEncoderTests(unittest.TestCase):
             patch("transformers.AutoProcessor.from_pretrained", return_value=processor) as processor_from_pretrained,
             patch("transformers.Qwen3VLModel.from_pretrained", return_value=model) as model_from_pretrained,
         ):
-            reg._load_encoder()
+            reg._load_provider()
             video = torch.rand(1, 2, 3, 4, 4)
             tokens = reg._encode_frames(video)
 
@@ -222,6 +275,112 @@ class CrepaQwenVLEncoderTests(unittest.TestCase):
         )
         self.assertEqual(model.feature_calls[-1]["pixel_values_shape"], torch.Size([2, 4]))
         self.assertEqual(model.feature_calls[-1]["pixel_values_dtype"], torch.float32)
+
+
+class CrepaVisionProviderIntegrationTests(unittest.TestCase):
+    def _make_config(self, **kwargs):
+        defaults = {
+            "crepa_enabled": True,
+            "crepa_block_index": 0,
+            "crepa_adjacent_distance": 0,
+            "crepa_adjacent_tau": 1.0,
+            "crepa_lambda": 0.5,
+            "crepa_model": "radio:c-radio_v4-h:adaptor=siglip2-g",
+            "crepa_encoder_image_size": 8,
+            "crepa_encoder_frames_batch_size": -1,
+            "crepa_normalize_by_frames": True,
+            "crepa_spatial_align": True,
+            "crepa_cumulative_neighbors": False,
+            "weight_dtype": torch.float32,
+        }
+        defaults.update(kwargs)
+        return SimpleNamespace(**defaults)
+
+    def test_provider_is_created_and_loaded_once(self):
+        provider = _DummyVisionProvider(hidden_size=4)
+        registry = _provider_registry(provider)
+        regularizer = CrepaRegularizer(
+            self._make_config(),
+            SimpleNamespace(device=torch.device("cpu")),
+            hidden_size=4,
+            vision_provider_registry=registry,
+        )
+        model = torch.nn.Module()
+
+        regularizer.attach_to_model(model)
+        regularizer.attach_to_model(model)
+
+        self.assertEqual(provider.load_calls, 1)
+        self.assertIs(regularizer.vision_provider, provider)
+        self.assertEqual(regularizer.encoder_dim, 4)
+
+    def test_provider_tokens_reach_compute_loss(self):
+        provider = _DummyVisionProvider(hidden_size=4, fill_value=1.0)
+        regularizer = CrepaRegularizer(
+            self._make_config(),
+            SimpleNamespace(device=torch.device("cpu")),
+            hidden_size=4,
+            vision_provider_registry=_provider_registry(provider),
+        )
+        regularizer.attach_to_model(torch.nn.Module())
+        regularizer.projector = torch.nn.Linear(4, 4, bias=False)
+        regularizer.projector.weight.data.copy_(torch.eye(4))
+        hidden_states = torch.ones(1, 2, 4)
+        latents = torch.zeros(1, 4, 2, 2, 2)
+
+        loss, logs = regularizer.compute_loss(
+            hidden_states,
+            latents,
+            _DummyVAE(dtype=torch.float32),
+        )
+
+        self.assertEqual(provider.preprocess_calls, 1)
+        self.assertEqual(provider.forward_calls, 1)
+        self.assertAlmostEqual(loss.item(), -0.5, places=5)
+        self.assertAlmostEqual(logs["crepa_alignment_score"], 1.0, places=5)
+
+    def test_provider_load_and_forward_errors_remain_fatal(self):
+        load_provider = _DummyVisionProvider(load_error=RuntimeError("load failed"))
+        load_regularizer = CrepaRegularizer(
+            self._make_config(),
+            SimpleNamespace(device=torch.device("cpu")),
+            hidden_size=4,
+            vision_provider_registry=_provider_registry(load_provider),
+        )
+        with self.assertRaisesRegex(RuntimeError, "load failed"):
+            load_regularizer.attach_to_model(torch.nn.Module())
+
+        forward_provider = _DummyVisionProvider(forward_error=RuntimeError("forward failed"))
+        forward_regularizer = CrepaRegularizer(
+            self._make_config(),
+            SimpleNamespace(device=torch.device("cpu")),
+            hidden_size=4,
+            vision_provider_registry=_provider_registry(forward_provider),
+        )
+        forward_regularizer.attach_to_model(torch.nn.Module())
+        forward_regularizer.projector = torch.nn.Linear(4, 4, bias=False)
+        forward_regularizer.projector.weight.data.copy_(torch.eye(4))
+        with self.assertRaisesRegex(RuntimeError, "forward failed"):
+            forward_regularizer.compute_loss(
+                torch.ones(1, 2, 4),
+                torch.zeros(1, 4, 2, 2, 2),
+                _DummyVAE(dtype=torch.float32),
+            )
+
+    def test_close_releases_provider(self):
+        provider = _DummyVisionProvider()
+        regularizer = CrepaRegularizer(
+            self._make_config(),
+            SimpleNamespace(device=torch.device("cpu")),
+            hidden_size=4,
+            vision_provider_registry=_provider_registry(provider),
+        )
+        regularizer.attach_to_model(torch.nn.Module())
+
+        regularizer.close()
+
+        self.assertEqual(provider.close_calls, 1)
+        self.assertIsNone(regularizer.vision_provider)
 
 
 class CrepaSchedulerTests(unittest.TestCase):
@@ -764,6 +923,16 @@ class _RecordingCrepaFoundation(_DummyCrepaFoundation):
 
 
 class CrepaModelFoundationTests(unittest.TestCase):
+    def test_model_foundation_closes_crepa_provider_lifecycle(self):
+        foundation = _DummyCrepaFoundation(SimpleNamespace())
+        regularizer = mock.Mock()
+        foundation.crepa_regularizer = regularizer
+
+        foundation._close_crepa_regularizer()
+
+        regularizer.close.assert_called_once_with()
+        self.assertIsNone(foundation.crepa_regularizer)
+
     def test_validate_crepa_self_flow_requires_supported_family(self):
         foundation = _DummyCrepaFoundation(
             SimpleNamespace(

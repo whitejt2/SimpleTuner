@@ -10,6 +10,8 @@ from simpletuner.helpers.training.vision_providers import (
     CRADIO_H_REPOSITORY,
     DEFAULT_CRADIO_H_REVISION,
     CRadioVisionProvider,
+    DinoVisionProvider,
+    QwenVisionProvider,
     VisionProvider,
     VisionProviderRegistry,
     VisionProviderSpec,
@@ -73,6 +75,46 @@ class _DummyRadioModel(torch.nn.Module):
                 ),
             )
         return output
+
+
+class _DummyDinoModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(1))
+
+    def forward(self, images):
+        return {
+            "x_norm_patchtokens": torch.ones(
+                images.shape[0], 2, 4, device=images.device, dtype=images.dtype
+            )
+        }
+
+
+class _DummyQwenProcessor:
+    image_token = "<image>"
+    vision_start_token = "<start>"
+    vision_end_token = "<end>"
+
+    def __call__(self, *, images, text, return_tensors):
+        self.last_text = text
+        return {
+            "pixel_values": torch.ones(len(images), 4),
+            "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+        }
+
+
+class _DummyQwenModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(1))
+
+    def get_image_features(self, *, pixel_values, image_grid_thw, return_dict):
+        return SimpleNamespace(
+            pooler_output=tuple(
+                torch.ones(2, 6, device=pixel_values.device, dtype=pixel_values.dtype)
+                for _ in range(image_grid_thw.shape[0])
+            )
+        )
 
 
 class VisionProviderSpecTests(unittest.TestCase):
@@ -141,6 +183,54 @@ class VisionProviderSpecTests(unittest.TestCase):
         for value in invalid_values:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 VisionProviderSpec.parse(value)
+
+
+class LegacyVisionProviderTests(unittest.TestCase):
+    def test_dino_provider_preserves_legacy_loader_and_patch_tokens(self):
+        model = _DummyDinoModel()
+        provider = DinoVisionProvider(
+            VisionProviderSpec.parse("dino_v2_g"),
+            device="cpu",
+            dtype=torch.bfloat16,
+            image_size=8,
+        )
+
+        with mock.patch("torch.hub.load", return_value=model) as hub_load:
+            provider.load()
+            processed = provider.preprocess(torch.ones(2, 3, 4, 4))
+            features = provider.forward_features(processed)
+
+        hub_load.assert_called_once_with("facebookresearch/dinov2", "dinov2_vitg14")
+        self.assertEqual(provider.dtype, torch.float32)
+        self.assertEqual(provider.hidden_size, 4)
+        self.assertEqual(features.shape, (2, 2, 4))
+        self.assertFalse(model.training)
+        self.assertTrue(all(not parameter.requires_grad for parameter in model.parameters()))
+
+    def test_qwen_provider_preserves_transformers_visual_feature_path(self):
+        processor = _DummyQwenProcessor()
+        model = _DummyQwenModel()
+        provider = QwenVisionProvider(
+            VisionProviderSpec.parse("qwen3-vl-4b"),
+            device="cpu",
+            dtype=torch.bfloat16,
+            image_size=8,
+        )
+
+        with (
+            mock.patch("transformers.AutoProcessor.from_pretrained", return_value=processor) as processor_load,
+            mock.patch("transformers.Qwen3VLModel.from_pretrained", return_value=model) as model_load,
+        ):
+            provider.load()
+            processed = provider.preprocess(torch.rand(2, 3, 4, 4))
+            features = provider.forward_features(processed)
+
+        processor_load.assert_called_once_with("Qwen/Qwen3-VL-4B-Instruct")
+        model_load.assert_called_once_with("Qwen/Qwen3-VL-4B-Instruct", torch_dtype=torch.float32)
+        self.assertEqual(provider.dtype, torch.float32)
+        self.assertEqual(provider.hidden_size, 6)
+        self.assertEqual(features.shape, (2, 2, 6))
+        self.assertEqual(processor.last_text, ["<start><image><end>", "<start><image><end>"])
 
 
 class CRadioVisionProviderTests(unittest.TestCase):

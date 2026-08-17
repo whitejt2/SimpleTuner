@@ -3001,6 +3001,12 @@ class ModelFoundation(ABC):
         if self.tokenizers is not None:
             self.tokenizers = None
 
+    def _close_crepa_regularizer(self) -> None:
+        regularizer = getattr(self, "crepa_regularizer", None)
+        if regularizer is not None:
+            regularizer.close()
+            self.crepa_regularizer = None
+
     def unload(self):
         """
         Comprehensively unload all model components to free GPU memory.
@@ -3008,6 +3014,7 @@ class ModelFoundation(ABC):
         """
         logger.info("Unloading all model components...")
         self._group_offload_configured = False
+        self._close_crepa_regularizer()
 
         # Unload VAE
         self.unload_vae()
@@ -6259,8 +6266,8 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self._init_urepa_regularizer()
 
     def _init_crepa_regularizer(self):
+        self._close_crepa_regularizer()
         if not getattr(self.config, "crepa_enabled", False):
-            self.crepa_regularizer = None
             return
 
         self._validate_crepa_configuration()

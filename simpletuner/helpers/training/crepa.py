@@ -7,86 +7,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from simpletuner.helpers.training.vision_providers import (
+    VisionProvider,
+    VisionProviderRegistry,
+    VisionProviderSpec,
+    create_default_vision_provider_registry,
+)
+
 if TYPE_CHECKING:
     from simpletuner.helpers.models.common import ModelFoundation
 
 logger = logging.getLogger(__name__)
-
-
-class QwenVLVisionEncoder(nn.Module):
-    """Adapter exposing Qwen-VL visual features through the same shape as DINO."""
-
-    preprocesses_frames = True
-
-    def __init__(self, model: nn.Module, processor, device: torch.device):
-        super().__init__()
-        self.model = model
-        self.processor = processor
-        self.device = device
-
-    @classmethod
-    def from_pretrained(cls, model_name: str, device: torch.device, dtype: torch.dtype) -> "QwenVLVisionEncoder":
-        from transformers import AutoProcessor, Qwen2_5_VLModel, Qwen2VLModel, Qwen3VLModel
-
-        normalized = model_name.lower()
-        if "qwen3" in normalized:
-            model_cls = Qwen3VLModel
-        elif "qwen2.5" in normalized or "qwen2_5" in normalized:
-            model_cls = Qwen2_5_VLModel
-        elif "qwen2" in normalized:
-            model_cls = Qwen2VLModel
-        else:
-            raise ValueError(f"Unsupported Qwen-VL encoder: {model_name}")
-
-        processor = AutoProcessor.from_pretrained(model_name)
-        model = model_cls.from_pretrained(model_name, torch_dtype=dtype)
-        model.eval().requires_grad_(False).to(device=device, dtype=dtype)
-        return cls(model=model, processor=processor, device=device)
-
-    def forward(self, frames: torch.Tensor) -> torch.Tensor:
-        frames = frames.detach().float().clamp(0, 1).cpu()
-        image_list = list(frames)
-        prompt = self._image_prompt()
-        batch = self.processor(
-            images=image_list,
-            text=[prompt] * len(image_list),
-            return_tensors="pt",
-        )
-        model_dtype = next(self.model.parameters()).dtype
-        pixel_values = batch["pixel_values"].to(device=self.device, dtype=model_dtype)
-        image_grid_thw = batch["image_grid_thw"].to(self.device)
-
-        with torch.no_grad():
-            output = self.model.get_image_features(
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                return_dict=True,
-            )
-        return self._stack_pooler_output(output.pooler_output)
-
-    def _image_prompt(self) -> str:
-        image_token = getattr(self.processor, "image_token", "<|image_pad|>")
-        vision_start = getattr(self.processor, "vision_start_token", "")
-        vision_end = getattr(self.processor, "vision_end_token", "")
-        return f"{vision_start}{image_token}{vision_end}"
-
-    def _stack_pooler_output(self, pooler_output) -> torch.Tensor:
-        if torch.is_tensor(pooler_output):
-            if pooler_output.ndim == 2:
-                return pooler_output.unsqueeze(0)
-            if pooler_output.ndim == 3:
-                return pooler_output
-            raise ValueError(f"Unexpected Qwen-VL pooler output shape: {pooler_output.shape}")
-
-        outputs = list(pooler_output)
-        if not outputs:
-            raise ValueError("Qwen-VL encoder returned no visual features.")
-
-        first_shape = outputs[0].shape
-        if any(output.shape != first_shape for output in outputs):
-            shapes = ", ".join(str(tuple(output.shape)) for output in outputs)
-            raise ValueError(f"Qwen-VL returned variable token counts for CREPA frames: {shapes}")
-        return torch.stack(outputs, dim=0)
 
 
 class CrepaMode(Enum):
@@ -277,6 +208,7 @@ class CrepaRegularizer:
         *,
         model_foundation: Optional["ModelFoundation"] = None,
         max_train_steps: int = 0,
+        vision_provider_registry: Optional[VisionProviderRegistry] = None,
     ):
         self.config = config
         self.device = accelerator.device
@@ -299,7 +231,9 @@ class CrepaRegularizer:
         self.scheduler = CrepaScheduler(config, max_train_steps) if self.enabled else None
         # Prefer explicit crepa_model, fall back to legacy crepa_encoder name.
         raw_encoder = getattr(config, "crepa_model", None) or getattr(config, "crepa_encoder", None)
-        self.encoder_name = self._resolve_encoder_name(raw_encoder)
+        self.provider_spec = VisionProviderSpec.parse(raw_encoder)
+        self.encoder_name = str(self.provider_spec)
+        self.vision_provider_registry = vision_provider_registry or create_default_vision_provider_registry()
         self.encoder_image_size = int(getattr(config, "crepa_encoder_image_size", 518) or 518)
         self.encoder_frames_batch_size = int(getattr(config, "crepa_encoder_frames_batch_size", -1) or -1)
         self.normalize_by_frames = bool(getattr(config, "crepa_normalize_by_frames", True))
@@ -316,7 +250,7 @@ class CrepaRegularizer:
         self.uses_internal_teacher_features = self.feature_source is not CrepaFeatureSource.ENCODER
         self.use_tae = bool(getattr(config, "crepa_use_tae", False))
         self.teacher_block_index = getattr(config, "crepa_teacher_block_index", None)
-        self.encoder: Optional[torch.nn.Module] = None
+        self.vision_provider: Optional[VisionProvider] = None
         self.encoder_dim: Optional[int] = None
         self.projector: Optional[torch.nn.Module] = None
 
@@ -350,7 +284,7 @@ class CrepaRegularizer:
             target_dim = self.hidden_size
             self.encoder_dim = target_dim
         else:
-            self._load_encoder()
+            self._load_provider()
             target_dim = self.encoder_dim
             if target_dim is None:
                 raise RuntimeError("CREPA failed to determine encoder output dimension.")
@@ -588,47 +522,17 @@ class CrepaRegularizer:
         interpolated = interpolated.permute(0, 2, 1).reshape(b, t, target_tokens, d)
         return interpolated
 
-    def _load_encoder(self):
-        if self.encoder is not None:
+    def _load_provider(self):
+        if self.vision_provider is not None:
             return
-        if self._is_qwen_vl_encoder(self.encoder_name):
-            dtype = self._encoder_dtype()
-            self.encoder = QwenVLVisionEncoder.from_pretrained(self.encoder_name, self.device, dtype)
-        else:
-            # Dinov2 torch hub exports lightweight models; user confirmed network usage is acceptable.
-            self.encoder = torch.hub.load("facebookresearch/dinov2", self.encoder_name)
-            self.encoder.eval().requires_grad_(False).to(self.device, dtype=torch.float32)
-
-        dummy = torch.zeros(1, 3, self.encoder_image_size, self.encoder_image_size, device=self.device)
-        with torch.no_grad():
-            encoded = self._forward_encoder(dummy)
-        self.encoder_dim = int(encoded.shape[-1])
-
-    def _forward_encoder(self, images: torch.Tensor) -> torch.Tensor:
-        enc_dtype = next(self.encoder.parameters()).dtype
-        images = images.to(dtype=enc_dtype)
-        with torch.no_grad():
-            output = self.encoder(images)
-        if isinstance(output, dict):
-            # Prefer patch tokens; fall back to class token if needed.
-            if "x_norm_patchtokens" in output:
-                tokens = output["x_norm_patchtokens"]
-            elif "x_norm_clstoken" in output:
-                tokens = output["x_norm_clstoken"].unsqueeze(1)
-            else:
-                tokens = next(iter(output.values()))
-        elif torch.is_tensor(output):
-            tokens = output
-        elif isinstance(output, (list, tuple)):
-            tokens = output[0]
-        else:
-            raise TypeError(f"Unsupported encoder output type: {type(output)}")
-
-        if tokens.ndim == 2:
-            tokens = tokens.unsqueeze(1)
-        if tokens.ndim != 3:
-            raise ValueError(f"Unexpected encoder token shape: {tokens.shape}")
-        return tokens
+        provider = self.vision_provider_registry.create(
+            self.provider_spec,
+            device=self.device,
+            dtype=self._encoder_dtype(),
+            image_size=self.encoder_image_size,
+        )
+        self.vision_provider = provider.load()
+        self.encoder_dim = int(self.vision_provider.hidden_size)
 
     def _decode_latents_unified(self, latents: torch.Tensor, vae: Optional[nn.Module]) -> torch.Tensor:
         """
@@ -677,26 +581,19 @@ class CrepaRegularizer:
 
     def _encode_frames(self, video: torch.Tensor) -> torch.Tensor:
         # video: (B, T, C, H, W) in [0,1]
+        if self.vision_provider is None:
+            self._load_provider()
         b, t, c, h, w = video.shape
         frames = video.reshape(b * t, c, h, w)
-        if not getattr(self.encoder, "preprocesses_frames", False):
-            frames = F.interpolate(
-                frames, size=(self.encoder_image_size, self.encoder_image_size), mode="bilinear", align_corners=False
-            )
-            enc_dtype = next(self.encoder.parameters()).dtype
-            frames = frames.to(dtype=enc_dtype)
-            mean = torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=enc_dtype).view(1, 3, 1, 1)
-            std = torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=enc_dtype).view(1, 3, 1, 1)
-            frames = (frames - mean) / std
-
         frames_batches = (
             list(torch.split(frames, self.encoder_frames_batch_size, dim=0))
             if self.encoder_frames_batch_size > 0
             else [frames]
         )
-        tokens = torch.cat(
-            [self._forward_encoder(frames_batch) for frames_batch in frames_batches], dim=0
-        )  # (BT, N_tokens, D)
+        tokens = torch.cat([
+            self.vision_provider.forward_features(self.vision_provider.preprocess(frames_batch))
+            for frames_batch in frames_batches
+        ], dim=0)
         tokens = tokens.view(b, t, tokens.shape[1], -1)
         return tokens
 
@@ -710,32 +607,6 @@ class CrepaRegularizer:
             raise ValueError(f"Unexpected frame feature shape: {frame_features.shape}")
         return frame_features
 
-    def _resolve_encoder_name(self, value: Optional[str]) -> str:
-        if not value:
-            return "dinov2_vitg14"
-        value = str(value).strip()
-        aliases = {
-            "dino_v2_g": "dinov2_vitg14",
-            "dinov2_g": "dinov2_vitg14",
-            "dinov2-vitg14": "dinov2_vitg14",
-            "dino_v2_s": "dinov2_vits14",
-            "dinov2_s": "dinov2_vits14",
-            "dinov2-vitb14": "dinov2_vitb14",
-            "qwen3_vl": "Qwen/Qwen3-VL-4B-Instruct",
-            "qwen3-vl": "Qwen/Qwen3-VL-4B-Instruct",
-            "qwen3_vl_4b": "Qwen/Qwen3-VL-4B-Instruct",
-            "qwen3-vl-4b": "Qwen/Qwen3-VL-4B-Instruct",
-            "qwen2.5_vl": "Qwen/Qwen2.5-VL-7B-Instruct",
-            "qwen2.5-vl": "Qwen/Qwen2.5-VL-7B-Instruct",
-            "qwen2.5_vl_7b": "Qwen/Qwen2.5-VL-7B-Instruct",
-            "qwen2.5-vl-7b": "Qwen/Qwen2.5-VL-7B-Instruct",
-        }
-        return aliases.get(value.lower(), value)
-
-    def _is_qwen_vl_encoder(self, value: str) -> bool:
-        normalized = value.lower()
-        return "qwen" in normalized and "vl" in normalized
-
     def _encoder_dtype(self) -> torch.dtype:
         if self.device.type == "cpu":
             return torch.float32
@@ -745,6 +616,12 @@ class CrepaRegularizer:
         if dtype is None:
             return torch.float32
         return dtype
+
+    def close(self) -> None:
+        if self.vision_provider is not None:
+            self.vision_provider.close()
+            self.vision_provider = None
+        self.encoder_dim = None
 
 
 class UrepaRegularizer:

@@ -186,6 +186,171 @@ class VisionProviderRegistry:
         return provider
 
 
+class DinoVisionProvider:
+    """Adapter for the existing DINOv2 Torch Hub teacher behavior."""
+
+    def __init__(
+        self,
+        spec: VisionProviderSpec,
+        *,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        image_size: int,
+        loader: Callable[..., Any] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.device = torch.device(device)
+        self.dtype = torch.float32
+        self.image_size = int(image_size)
+        self.hidden_size: int | None = None
+        self.model: torch.nn.Module | None = None
+        self._loader = loader
+
+    def load(self) -> "DinoVisionProvider":
+        if self.model is not None:
+            return self
+        if self._loader is None:
+            model = torch.hub.load("facebookresearch/dinov2", self.spec.model)
+        else:
+            model = self._loader(self.spec)
+        self.model = model.eval().requires_grad_(False).to(device=self.device, dtype=self.dtype)
+        with torch.inference_mode():
+            sample = self.preprocess(torch.zeros(1, 3, self.image_size, self.image_size))
+            self.hidden_size = int(self.forward_features(sample).shape[-1])
+        return self
+
+    def preprocess(self, images: torch.Tensor) -> torch.Tensor:
+        if images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError(f"DINO expected RGB images shaped [B,3,H,W], got {tuple(images.shape)}.")
+        images = F.interpolate(
+            images.detach().float().clamp(0, 1),
+            size=(self.image_size, self.image_size),
+            mode="bilinear",
+            align_corners=False,
+        ).to(device=self.device, dtype=self.dtype)
+        mean = torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=self.dtype).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=self.dtype).view(1, 3, 1, 1)
+        return (images - mean) / std
+
+    def forward_features(self, images: torch.Tensor) -> torch.Tensor:
+        if self.model is None:
+            raise RuntimeError("DINO provider must be loaded before extracting features.")
+        with torch.inference_mode():
+            output = self.model(images.to(device=self.device, dtype=self.dtype))
+        if isinstance(output, dict):
+            if "x_norm_patchtokens" in output:
+                features = output["x_norm_patchtokens"]
+            elif "x_norm_clstoken" in output:
+                features = output["x_norm_clstoken"]
+            else:
+                raise RuntimeError("DINO returned no normalized patch or class tokens.")
+        elif torch.is_tensor(output):
+            features = output
+        elif isinstance(output, (tuple, list)) and output:
+            features = output[0]
+        else:
+            raise TypeError(f"DINO returned unsupported output type {type(output).__name__}.")
+        return validate_token_features(features, source="DINO")
+
+    def close(self) -> None:
+        self.model = None
+        self.hidden_size = None
+
+
+class QwenVisionProvider:
+    """Adapter for the existing Qwen-VL visual feature path."""
+
+    def __init__(
+        self,
+        spec: VisionProviderSpec,
+        *,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        image_size: int,
+        loader: Callable[..., Any] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.device = torch.device(device)
+        self.dtype = torch.float32 if self.device.type == "cpu" else dtype
+        self.image_size = int(image_size)
+        self.hidden_size: int | None = None
+        self.model: torch.nn.Module | None = None
+        self.processor: Any = None
+        self._loader = loader
+
+    def load(self) -> "QwenVisionProvider":
+        if self.model is not None:
+            return self
+        if self._loader is not None:
+            model, processor = self._loader(self.spec)
+        else:
+            from transformers import AutoProcessor, Qwen2_5_VLModel, Qwen2VLModel, Qwen3VLModel
+
+            normalized = self.spec.model.lower()
+            if "qwen3" in normalized:
+                model_class = Qwen3VLModel
+            elif "qwen2.5" in normalized or "qwen2_5" in normalized:
+                model_class = Qwen2_5_VLModel
+            elif "qwen2" in normalized:
+                model_class = Qwen2VLModel
+            else:
+                raise ValueError(f"Unsupported Qwen-VL model {self.spec.model!r}.")
+            processor = AutoProcessor.from_pretrained(self.spec.model)
+            model = model_class.from_pretrained(self.spec.model, torch_dtype=self.dtype)
+
+        self.processor = processor
+        self.model = model.eval().requires_grad_(False).to(device=self.device, dtype=self.dtype)
+        with torch.inference_mode():
+            sample = self.preprocess(torch.zeros(1, 3, self.image_size, self.image_size))
+            self.hidden_size = int(self.forward_features(sample).shape[-1])
+        return self
+
+    def preprocess(self, images: torch.Tensor) -> torch.Tensor:
+        if images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError(f"Qwen-VL expected RGB images shaped [B,3,H,W], got {tuple(images.shape)}.")
+        return images.detach().float().clamp(0, 1).cpu()
+
+    def forward_features(self, images: torch.Tensor) -> torch.Tensor:
+        if self.model is None or self.processor is None:
+            raise RuntimeError("Qwen-VL provider must be loaded before extracting features.")
+        image_token = getattr(self.processor, "image_token", "<|image_pad|>")
+        vision_start = getattr(self.processor, "vision_start_token", "")
+        vision_end = getattr(self.processor, "vision_end_token", "")
+        prompt = f"{vision_start}{image_token}{vision_end}"
+        image_list = list(images.detach().float().clamp(0, 1).cpu())
+        batch = self.processor(
+            images=image_list,
+            text=[prompt] * len(image_list),
+            return_tensors="pt",
+        )
+        pixel_values = batch["pixel_values"].to(device=self.device, dtype=self.dtype)
+        image_grid_thw = batch["image_grid_thw"].to(self.device)
+        with torch.inference_mode():
+            output = self.model.get_image_features(
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                return_dict=True,
+            )
+        pooler_output = output.pooler_output
+        if torch.is_tensor(pooler_output):
+            features = pooler_output
+        else:
+            outputs = list(pooler_output)
+            if not outputs:
+                raise ValueError("Qwen-VL returned no visual features.")
+            first_shape = outputs[0].shape
+            if any(item.shape != first_shape for item in outputs):
+                shapes = ", ".join(str(tuple(item.shape)) for item in outputs)
+                raise ValueError(f"Qwen-VL returned variable token counts: {shapes}.")
+            features = torch.stack(outputs)
+        return validate_token_features(features, source="Qwen-VL")
+
+    def close(self) -> None:
+        self.model = None
+        self.processor = None
+        self.hidden_size = None
+
+
 class CRadioVisionProvider:
     """C-RADIOv4-H spatial features loaded from a pinned Hugging Face revision."""
 
@@ -395,6 +560,8 @@ class CRadioVisionProvider:
 
 def create_default_vision_provider_registry() -> VisionProviderRegistry:
     registry = VisionProviderRegistry()
+    registry.register("dino", DinoVisionProvider)
+    registry.register("qwen-vl", QwenVisionProvider)
     registry.register("radio", CRadioVisionProvider)
     return registry
 
