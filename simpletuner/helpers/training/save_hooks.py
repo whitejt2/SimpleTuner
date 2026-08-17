@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import types
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -38,6 +39,7 @@ else:
 MODEL_SPEC_VERSION = "1.0.1"
 LORA_SAFETENSORS_FILENAME = "pytorch_lora_weights.safetensors"
 EMA_SAFETENSORS_FILENAME = "ema_model.safetensors"
+AUXILIARY_STATE_FILENAME = "auxiliary_state.json"
 
 
 @dataclass(frozen=True)
@@ -371,6 +373,45 @@ class SaveHookManager:
             rank = get_rank()
             if rank > 0:
                 self.training_state_path = f"training_state-rank{rank}.json"
+
+    def _save_auxiliary_state(self, output_dir: str, *, is_main_process: bool) -> None:
+        if not is_main_process:
+            return
+        model = getattr(self, "model", None)
+        state_getter = getattr(model, "auxiliary_state_dict", None)
+        if not callable(state_getter):
+            return
+        state = state_getter()
+        if not state:
+            return
+        destination = os.path.join(output_dir, AUXILIARY_STATE_FILENAME)
+        temporary = os.path.join(
+            output_dir,
+            f".{AUXILIARY_STATE_FILENAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp",
+        )
+        os.makedirs(output_dir, exist_ok=True)
+        try:
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(state, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, destination)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+            raise
+
+    def _load_auxiliary_state(self, input_dir: str) -> None:
+        state_loader = getattr(getattr(self, "model", None), "load_auxiliary_state_dict", None)
+        if not callable(state_loader):
+            return
+        path = os.path.join(input_dir, AUXILIARY_STATE_FILENAME)
+        if not os.path.isfile(path):
+            return
+        with open(path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        state_loader(state)
 
     def _is_fsdp2(self) -> bool:
         fsdp_plugin = getattr(getattr(self.accelerator, "state", None), "fsdp_plugin", None)
@@ -1166,6 +1207,7 @@ class SaveHookManager:
             distributed_type = getattr(self.accelerator, "distributed_type", DistributedType.NO)
             is_main_process = getattr(self.accelerator, "is_main_process", True)
             is_local_main_process = getattr(self.accelerator, "is_local_main_process", True)
+        self._save_auxiliary_state(output_dir, is_main_process=is_main_process)
 
         # One writer per node, so the file also lands on node-local storage in
         # multi-node runs. Concurrent node-mains on a shared filesystem are safe
@@ -1281,6 +1323,7 @@ class SaveHookManager:
             StateTracker.load_training_state(training_state_path)
         else:
             logger.warning(f"Could not find {training_state_path} in checkpoint dir {input_dir}")
+        self._load_auxiliary_state(input_dir)
         StateTracker.load_ramtorch_prefetch_orders(input_dir)
         self._load_ema_state(input_dir)
         is_fsdp2_run = self._is_fsdp2()

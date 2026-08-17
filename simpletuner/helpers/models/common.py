@@ -51,6 +51,7 @@ from simpletuner.helpers.training.custom_schedule import (
 )
 from simpletuner.helpers.training.deepspeed import deepspeed_zero_init_disabled_context_manager, prepare_model_for_deepspeed
 from simpletuner.helpers.training.flow_match import fix_flow_match_euler_schedule_bounds
+from simpletuner.helpers.training.identity_anchor import IdentityAnchorRegularizer
 from simpletuner.helpers.training.layersync import LayerSyncRegularizer
 from simpletuner.helpers.training.lora_format import (
     PEFTLoRAFormat,
@@ -556,6 +557,7 @@ class ModelFoundation(ABC):
         self._twinflow_allow_student_teacher = False
         self._twinflow_requires_ema = False
         self.layersync_regularizer: Optional[LayerSyncRegularizer] = None
+        self.identity_anchor_regularizer: Optional[IdentityAnchorRegularizer] = None
         self._validate_twinflow_config()
 
     def pack_text_embeddings_for_cache(self, embeddings):
@@ -6004,6 +6006,26 @@ class ModelFoundation(ABC):
         """
         return self.loss(prepared_batch, model_output, apply_conditioning_mask=apply_conditioning_mask), None
 
+    def auxiliary_state_dict(self) -> dict:
+        state = {}
+        identity = getattr(self, "identity_anchor_regularizer", None)
+        if identity is not None and hasattr(identity, "state_dict"):
+            state["identity"] = identity.state_dict()
+        return state
+
+    def load_auxiliary_state_dict(self, state: Mapping) -> None:
+        if not isinstance(state, Mapping):
+            raise TypeError("auxiliary checkpoint state must be a mapping")
+        identity_state = state.get("identity")
+        if identity_state is None:
+            return
+        identity = getattr(self, "identity_anchor_regularizer", None)
+        if identity is None:
+            raise RuntimeError(
+                "checkpoint contains identity scheduler state but identity anchoring is not initialized"
+            )
+        identity.load_state_dict(identity_state)
+
     def auxiliary_loss(
         self,
         model_output,
@@ -6032,6 +6054,22 @@ class ModelFoundation(ABC):
                 except Exception:
                     logger.exception("TwinFlow auxiliary loss failed; stopping because TwinFlow is explicitly enabled.")
                     raise
+
+            identity = getattr(self, "identity_anchor_regularizer", None)
+            if identity is not None and identity.enabled:
+                identity_loss, identity_logs = identity.compute_loss(
+                    foundation=self,
+                    model_output=model_output,
+                    prepared_batch=prepared_batch,
+                    global_step=StateTracker.get_global_step(),
+                    optimizer_step_boundary=bool(
+                        getattr(getattr(self, "accelerator", None), "sync_gradients", True)
+                    ),
+                )
+                if identity_loss is not None:
+                    loss = loss + identity_loss
+                if identity_logs:
+                    aux_logs = (aux_logs or {}) | identity_logs
 
             if apply_layersync:
                 loss, aux_logs = self._apply_layersync_regularizer(loss, aux_logs, hidden_states_buffer)

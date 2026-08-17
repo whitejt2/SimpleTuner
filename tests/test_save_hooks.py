@@ -1,5 +1,6 @@
 import json
 import multiprocessing
+import os
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -81,6 +82,54 @@ class SaveHookManagerTests(unittest.TestCase):
             manager.save_model_hook([], [], output_dir)
 
         self.assertEqual(save_orders.call_count, 1)
+
+    def test_auxiliary_scheduler_state_is_saved_atomically_on_main_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = object.__new__(SaveHookManager)
+            manager.model = SimpleNamespace(
+                auxiliary_state_dict=lambda: {"identity": {"last_optimizer_step": 10}}
+            )
+            manager.accelerator = SimpleNamespace(is_main_process=True)
+            replacements = []
+            real_replace = os.replace
+
+            def replace(source, destination):
+                replacements.append((Path(source), Path(destination)))
+                real_replace(source, destination)
+
+            with patch("simpletuner.helpers.training.save_hooks.os.replace", side_effect=replace):
+                manager._save_auxiliary_state(directory, is_main_process=True)
+
+            state_path = Path(directory) / "auxiliary_state.json"
+            self.assertEqual({"identity": {"last_optimizer_step": 10}}, json.loads(state_path.read_text()))
+            self.assertEqual(1, len(replacements))
+            self.assertEqual(state_path.parent, replacements[0][0].parent)
+            self.assertEqual(state_path, replacements[0][1])
+
+    def test_auxiliary_scheduler_state_is_not_written_by_non_main_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = object.__new__(SaveHookManager)
+            manager.model = SimpleNamespace(auxiliary_state_dict=lambda: {"identity": {}})
+            manager._save_auxiliary_state(directory, is_main_process=False)
+            self.assertFalse((Path(directory) / "auxiliary_state.json").exists())
+
+    def test_auxiliary_scheduler_state_is_restored(self):
+        loaded = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = {"identity": {"last_optimizer_step": 20}}
+            (Path(directory) / "auxiliary_state.json").write_text(json.dumps(state))
+            manager = object.__new__(SaveHookManager)
+            manager.model = SimpleNamespace(load_auxiliary_state_dict=loaded.append)
+            manager._load_auxiliary_state(directory)
+
+        self.assertEqual([state], loaded)
+
+    def test_missing_auxiliary_state_remains_compatible_with_old_checkpoint(self):
+        manager = object.__new__(SaveHookManager)
+        manager.model = SimpleNamespace(load_auxiliary_state_dict=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            manager._load_auxiliary_state(directory)
+        manager.model.load_auxiliary_state_dict.assert_not_called()
 
     def test_training_state_is_saved_on_every_rank(self):
         for is_local_main_process in (True, False):

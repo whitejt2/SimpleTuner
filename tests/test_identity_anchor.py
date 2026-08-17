@@ -3,16 +3,28 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
+from simpletuner.helpers.models.common import ModelFoundation, PredictionTypes
 from simpletuner.helpers.training.auxiliary_cache import (
     AuxiliaryCacheKey,
     AtomicTensorCache,
     CacheCorruptionError,
 )
-from simpletuner.helpers.training.identity_anchor import IdentityAnchor, IdentityTargetRequest
-from simpletuner.helpers.training.sapiens2 import Sapiens2AssetSpec, Sapiens2PreprocessSpec
+from simpletuner.helpers.training.identity_anchor import (
+    IdentityAnchor,
+    IdentityAnchorRegularizer,
+    IdentityTargetRequest,
+    estimate_clean_latents,
+)
+from simpletuner.helpers.training.sapiens2 import (
+    Sapiens2AssetSpec,
+    Sapiens2PreprocessSpec,
+    Sapiens2PretrainTeacher,
+)
+from simpletuner.helpers.training.state_tracker import StateTracker
 
 
 class FakeTeacher:
@@ -247,6 +259,304 @@ class IdentityAnchorTests(unittest.TestCase):
         self.assertTrue(all(event["eta_seconds"] >= 0 for event in events))
         self.assertEqual(2, events[-1]["current"])
         self.assertEqual(0.0, events[-1]["cache_hit_rate"])
+
+
+class FakeVAE(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.decoder = torch.nn.Conv2d(3, 3, kernel_size=1, bias=False)
+        torch.nn.init.eye_(self.decoder.weight[:, :, 0, 0])
+        self.config = SimpleNamespace(scaling_factor=1.0, latents_mean=None, latents_std=None)
+        self.decode_inputs = []
+
+    def decode(self, latents):
+        self.decode_inputs.append(latents)
+        return SimpleNamespace(sample=self.decoder(latents))
+
+
+class FakeTAE(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.decoder = torch.nn.Conv2d(3, 3, kernel_size=1, bias=False)
+        torch.nn.init.eye_(self.decoder.weight[:, :, 0, 0])
+
+    @property
+    def device(self):
+        return next(self.parameters()).device
+
+    @property
+    def dtype(self):
+        return next(self.parameters()).dtype
+
+    def decode(self, latents):
+        return torch.sigmoid(self.decoder(latents))
+
+
+class FakeFeatureModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.projection = torch.nn.Linear(3, 4, bias=False)
+        torch.nn.init.constant_(self.projection.weight, 0.25)
+
+    def forward(self, pixel_values):
+        pooled = pixel_values.mean(dim=(-2, -1))
+        return SimpleNamespace(last_hidden_state=self.projection(pooled).unsqueeze(1))
+
+
+class FakeIdentityFoundation:
+    PREDICTION_TYPE = PredictionTypes.FLOW_MATCHING
+    NAME = "fake-image"
+
+    def __init__(self):
+        self.accelerator = SimpleNamespace(device=torch.device("cpu"), sync_gradients=True)
+        self.vae = FakeVAE()
+        self.noise_schedule = SimpleNamespace(
+            alphas_cumprod=torch.tensor([0.81, 0.64], dtype=torch.float32)
+        )
+
+    def prediction_to_noiseward_flow(self, prediction):
+        return prediction
+
+    def get_vae(self):
+        return self.vae
+
+    def denormalize_latents_for_preview(self, latents):
+        return latents
+
+    def pre_latent_decode(self, latents):
+        return latents
+
+    def _ensure_video_format(self, decoded):
+        return decoded.unsqueeze(1) if decoded.ndim == 4 else decoded
+
+
+class ConcreteModelFoundation(ModelFoundation):
+    def _encode_prompts(self, prompts, is_negative_prompt=False):
+        raise NotImplementedError
+
+    def convert_negative_text_embed_for_pipeline(self, text_embedding):
+        raise NotImplementedError
+
+    def convert_text_embed_for_pipeline(self, text_embedding):
+        raise NotImplementedError
+
+    def model_predict(self, prepared_batch):
+        raise NotImplementedError
+
+
+def make_teacher():
+    model = FakeFeatureModel().eval().requires_grad_(False)
+    return Sapiens2PretrainTeacher(
+        model,
+        Sapiens2AssetSpec(),
+        Sapiens2PreprocessSpec(
+            size=(4, 4),
+            mean=(0.0, 0.0, 0.0),
+            std=(1.0, 1.0, 1.0),
+        ),
+    )
+
+
+class IdentityAnchorRegularizerTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(1234)
+        self.foundation = FakeIdentityFoundation()
+        self.teacher = make_teacher()
+        self.adapter = torch.nn.Conv2d(3, 3, kernel_size=1, bias=False)
+        torch.nn.init.eye_(self.adapter.weight[:, :, 0, 0])
+        self.noisy = torch.rand(2, 3, 4, 4) * 0.2
+        self.prepared_batch = {
+            "noisy_latents": self.noisy,
+            "sigmas": torch.tensor([0.25, 0.5]),
+            "sapiens2_identity_targets": torch.tensor(
+                [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
+            ),
+            "sapiens2_identity_cache_hit_rate": 1.0,
+        }
+
+    def _model_output(self):
+        return {"model_prediction": self.adapter(self.noisy)}
+
+    def _regularizer(self, **kwargs):
+        settings = {
+            "teacher": self.teacher,
+            "enabled": True,
+            "weight": 0.25,
+            "every_n_steps": 10,
+            "decode_mode": "vae",
+        }
+        settings.update(kwargs)
+        return IdentityAnchorRegularizer(**settings)
+
+    def test_flow_x0_estimate_uses_foundation_prediction_direction(self):
+        prediction = self.adapter(self.noisy)
+        clean = estimate_clean_latents(
+            foundation=self.foundation,
+            prepared_batch=self.prepared_batch,
+            model_output={"model_prediction": prediction},
+        )
+        sigma = self.prepared_batch["sigmas"].view(2, 1, 1, 1)
+        torch.testing.assert_close(clean, self.noisy - sigma * prediction)
+
+    def test_epsilon_and_velocity_x0_estimates_use_scheduler_alphas(self):
+        prediction = self.adapter(self.noisy)
+        batch = {"noisy_latents": self.noisy, "timesteps": torch.tensor([0, 1])}
+        alpha = torch.tensor([0.9, 0.8]).view(2, 1, 1, 1)
+        sigma = torch.tensor([0.4358899, 0.6]).view(2, 1, 1, 1)
+
+        self.foundation.PREDICTION_TYPE = PredictionTypes.EPSILON
+        epsilon_x0 = estimate_clean_latents(
+            foundation=self.foundation,
+            prepared_batch=batch,
+            model_output={"model_prediction": prediction},
+        )
+        torch.testing.assert_close(epsilon_x0, (self.noisy - sigma * prediction) / alpha)
+
+        self.foundation.PREDICTION_TYPE = PredictionTypes.V_PREDICTION
+        velocity_x0 = estimate_clean_latents(
+            foundation=self.foundation,
+            prepared_batch=batch,
+            model_output={"model_prediction": prediction},
+        )
+        torch.testing.assert_close(velocity_x0, alpha * self.noisy - sigma * prediction)
+
+    def test_due_loss_backpropagates_only_to_adapter_not_teacher_or_vae(self):
+        regularizer = self._regularizer()
+        identity_loss, metrics = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        identity_loss.backward()
+
+        self.assertTrue(torch.isfinite(identity_loss))
+        self.assertIsNotNone(self.adapter.weight.grad)
+        self.assertGreater(self.adapter.weight.grad.abs().sum().item(), 0)
+        self.assertTrue(all(parameter.grad is None for parameter in self.teacher.model.parameters()))
+        self.assertTrue(all(parameter.grad is None for parameter in self.foundation.vae.parameters()))
+        self.assertTrue(all(not parameter.requires_grad for parameter in self.teacher.model.parameters()))
+        self.assertTrue(all(not parameter.requires_grad for parameter in self.foundation.vae.parameters()))
+        self.assertTrue(self.foundation.vae.decode_inputs[0].requires_grad)
+        self.assertEqual(1.0, metrics["sapiens2_identity/running"])
+        self.assertEqual(1.0, metrics["sapiens2_identity/cache_hit_rate"])
+        for key in (
+            "sapiens2_identity/loss",
+            "sapiens2_identity/teacher_seconds",
+            "sapiens2_identity/decode_seconds",
+            "sapiens2_identity/peak_allocated_mb",
+            "sapiens2_identity/peak_reserved_mb",
+        ):
+            self.assertIn(key, metrics)
+
+    def test_tae_decode_is_differentiable_but_keeps_decoder_frozen(self):
+        tae = FakeTAE()
+        self.foundation.get_validation_preview_decoder = lambda: tae
+        regularizer = self._regularizer(decode_mode="tae")
+        loss, _ = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        loss.backward()
+
+        self.assertGreater(self.adapter.weight.grad.abs().sum().item(), 0)
+        self.assertTrue(all(parameter.grad is None for parameter in tae.parameters()))
+        self.assertTrue(all(not parameter.requires_grad for parameter in tae.parameters()))
+
+    def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
+        regularizer = self._regularizer()
+        ran_at = []
+        for completed_steps in range(30):
+            skipped_loss, _ = regularizer.compute_loss(
+                foundation=self.foundation,
+                model_output=self._model_output(),
+                prepared_batch=self.prepared_batch,
+                global_step=completed_steps,
+                optimizer_step_boundary=False,
+            )
+            self.assertIsNone(skipped_loss)
+            loss, metrics = regularizer.compute_loss(
+                foundation=self.foundation,
+                model_output=self._model_output(),
+                prepared_batch=self.prepared_batch,
+                global_step=completed_steps,
+                optimizer_step_boundary=True,
+            )
+            if loss is not None:
+                ran_at.append(int(metrics["sapiens2_identity/optimizer_step"]))
+        self.assertEqual([10, 20, 30], ran_at)
+
+    def test_schedule_state_round_trip_preserves_resume_cadence(self):
+        original = self._regularizer()
+        original.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        resumed = self._regularizer()
+        resumed.load_state_dict(original.state_dict())
+
+        duplicate, _ = resumed.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        next_loss, metrics = resumed.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=19,
+            optimizer_step_boundary=True,
+        )
+        self.assertIsNone(duplicate)
+        self.assertIsNotNone(next_loss)
+        self.assertEqual(20.0, metrics["sapiens2_identity/optimizer_step"])
+
+    def test_due_step_fails_loudly_without_cached_targets(self):
+        regularizer = self._regularizer()
+        with self.assertRaisesRegex(RuntimeError, "cached Sapiens2 identity targets"):
+            regularizer.compute_loss(
+                foundation=self.foundation,
+                model_output=self._model_output(),
+                prepared_batch={
+                    "noisy_latents": self.noisy,
+                    "sigmas": torch.tensor([0.25, 0.5]),
+                },
+                global_step=9,
+                optimizer_step_boundary=True,
+            )
+
+    def test_model_foundation_hook_adds_identity_loss_and_neutral_metrics(self):
+        foundation = object.__new__(ConcreteModelFoundation)
+        foundation.identity_anchor_regularizer = self._regularizer()
+        foundation.accelerator = self.foundation.accelerator
+        foundation._twinflow_active = lambda: False
+        foundation._apply_layersync_regularizer = lambda loss, logs, hidden: (loss, logs)
+        foundation.PREDICTION_TYPE = PredictionTypes.FLOW_MATCHING
+        foundation.prediction_to_noiseward_flow = lambda prediction: prediction
+        foundation.get_vae = self.foundation.get_vae
+        foundation.denormalize_latents_for_preview = self.foundation.denormalize_latents_for_preview
+        foundation.pre_latent_decode = self.foundation.pre_latent_decode
+        foundation._ensure_video_format = self.foundation._ensure_video_format
+        StateTracker.set_global_step(9)
+
+        total, metrics = ConcreteModelFoundation.auxiliary_loss(
+            foundation,
+            self._model_output(),
+            self.prepared_batch,
+            torch.tensor(2.0, requires_grad=True),
+            apply_layersync=False,
+        )
+        self.assertGreater(total.item(), 2.0)
+        self.assertEqual(1.0, metrics["sapiens2_identity/running"])
 
 
 if __name__ == "__main__":
