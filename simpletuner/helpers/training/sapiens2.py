@@ -17,6 +17,20 @@ from simpletuner.helpers.training.auxiliary_cache import ProgressHeartbeat
 
 SAPIENS2_PRETRAIN_1B_REPO = "facebook/sapiens2-pretrain-1b"
 SAPIENS2_PRETRAIN_1B_REVISION = "267ee98834051d5a25ccef32bddbe9748f701c28"
+SAPIENS2_DENSE_1B_REPOSITORIES = {
+    "pose": "facebook/sapiens2-pose-1b",
+    "seg": "facebook/sapiens2-seg-1b",
+    "normal": "facebook/sapiens2-normal-1b",
+    "pointmap": "facebook/sapiens2-pointmap-1b",
+    "matting": "facebook/sapiens2-matting-1b",
+}
+SAPIENS2_DENSE_1B_REVISIONS = {
+    "pose": "f5fed8b97b99698d5eea1d14ff0855d0b4c3f000",
+    "seg": "60cf0b3584d68dccca9adb3b59677b72a5611378",
+    "normal": "3480505c6690732dfdc91e7078213dba14844ab3",
+    "pointmap": "54215eb82a4d9cbeabdc5c2c2e1b09086212e6f1",
+    "matting": "88b79074a58a0e2bb5befc00a237488c43cd94da",
+}
 SAPIENS2_CACHE_IDENTITY_SCHEMA_VERSION = 1
 _PINNED_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
@@ -111,6 +125,48 @@ class Sapiens2AssetSpec:
             "revision": self.revision,
             "preprocess": preprocess.cache_identity(),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class Sapiens2DenseAssetSpec:
+    """Exact official Hub identity for one supported Sapiens2 1B dense teacher."""
+
+    task: str
+    repo_id: str
+    revision: str
+
+    def __post_init__(self) -> None:
+        if self.task not in SAPIENS2_DENSE_1B_REPOSITORIES:
+            valid = ", ".join(SAPIENS2_DENSE_1B_REPOSITORIES)
+            raise ValueError(f"Unknown Sapiens2 dense task {self.task!r}; expected one of: {valid}.")
+        expected_repo = SAPIENS2_DENSE_1B_REPOSITORIES[self.task]
+        if self.repo_id != expected_repo:
+            if self.repo_id in SAPIENS2_DENSE_1B_REPOSITORIES.values():
+                raise ValueError(
+                    f"Sapiens2 dense asset {self.repo_id} does not match task {self.task}; "
+                    f"expected {expected_repo}."
+                )
+            raise ValueError(
+                f"Sapiens2 dense task {self.task} must use the exact official Sapiens2 1B "
+                f"repository {expected_repo}."
+            )
+        if not isinstance(self.revision, str) or not _PINNED_REVISION_PATTERN.fullmatch(self.revision):
+            raise ValueError("Sapiens2 dense revision must be a pinned 40-character lowercase commit SHA.")
+
+    def cache_identity(self, preprocess: Sapiens2PreprocessSpec) -> dict:
+        return {
+            "schema_version": SAPIENS2_CACHE_IDENTITY_SCHEMA_VERSION,
+            "task": self.task,
+            "repo_id": self.repo_id,
+            "revision": self.revision,
+            "preprocess": preprocess.cache_identity(),
+        }
+
+
+SAPIENS2_DENSE_1B_ASSETS = {
+    task: Sapiens2DenseAssetSpec(task=task, repo_id=repo_id, revision=SAPIENS2_DENSE_1B_REVISIONS[task])
+    for task, repo_id in SAPIENS2_DENSE_1B_REPOSITORIES.items()
+}
 
 
 class Sapiens2PretrainTeacher:
