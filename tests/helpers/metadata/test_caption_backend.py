@@ -1,4 +1,5 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -176,6 +177,26 @@ class TestCaptionMetadataBackend(unittest.TestCase):
         payload = list(caption_backend.iter_records())
         captions = sorted(record.caption_text for record in payload)
         self.assertEqual(captions, ["Example 1", "fallback caption"])
+
+    def test_build_sfad_statistics_uses_bounded_streaming_manifest_identity(self):
+        self.backend.write(f"{self.instance_dir}/only.txt", "trigger portrait\ntrigger landscape")
+        caption_backend = self._create_backend()
+        caption_backend.ingest_from_file_cache({f"{self.instance_dir}/only.txt": False})
+        manifest = SimpleNamespace(manifest_checksum="a" * 64, spec_fingerprint="b" * 64)
+
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = caption_backend.build_sfad_statistics(
+                protected_phrases=["trigger"],
+                cache_dir=directory,
+                streaming_manifest=manifest,
+                max_tokens=8,
+                max_pairs=8,
+            )
+            cached = list(Path(directory).glob("caption-*.json"))
+
+        self.assertEqual(artifact.statistics.caption_count, 2)
+        self.assertEqual(artifact.spec.streaming_manifest_fingerprint, "a" * 64)
+        self.assertEqual(len(cached), 1)
 
 
 if __name__ == "__main__":

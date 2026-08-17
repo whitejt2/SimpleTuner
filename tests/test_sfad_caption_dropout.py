@@ -1,11 +1,21 @@
 import math
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from simpletuner.helpers.training.sfad import (
     SFAD_POLICY_VERSION,
     CaptionStatistics,
     ProtectedPhraseMatcher,
     SFADPolicy,
+    SFADStatisticsArtifact,
+    SFADStatisticsBuilder,
+    SFADStatisticsCorruptionError,
+    SFADStatisticsSpec,
+    caption_records_fingerprint,
 )
 
 
@@ -46,6 +56,137 @@ class CaptionStatisticsTests(unittest.TestCase):
         invalid = dict(payload, version=SFAD_POLICY_VERSION + 1)
         with self.assertRaisesRegex(ValueError, "version"):
             CaptionStatistics.from_dict(invalid)
+
+
+class SFADStatisticsCacheTests(unittest.TestCase):
+    @staticmethod
+    def records():
+        return (
+            ("sample-a", "red fox style portrait portrait"),
+            ("sample-b", "red fox style blonde hair"),
+            ("sample-c", "blue bird landscape"),
+        )
+
+    def spec(self, **overrides):
+        values = {
+            "dataset_fingerprint": caption_records_fingerprint(self.records()),
+            "protected_phrases": ("red fox style",),
+            "case_sensitive": False,
+            "max_tokens": 32,
+            "max_pairs": 64,
+        }
+        values.update(overrides)
+        return SFADStatisticsSpec(**values)
+
+    def test_cache_key_covers_dataset_policy_tokenizer_and_triggers(self):
+        baseline = self.spec()
+
+        self.assertNotEqual(baseline.fingerprint(), self.spec(dataset_fingerprint="f" * 64).fingerprint())
+        self.assertNotEqual(baseline.fingerprint(), self.spec(policy_version=baseline.policy_version + 1).fingerprint())
+        self.assertNotEqual(baseline.fingerprint(), self.spec(case_sensitive=True).fingerprint())
+        self.assertNotEqual(baseline.fingerprint(), self.spec(protected_phrases=("another trigger",)).fingerprint())
+
+    def test_bounded_builder_is_deterministic_and_never_exceeds_limits(self):
+        records = tuple((f"sample-{index}", f"trigger token-{index} common") for index in range(100))
+        spec = SFADStatisticsSpec(
+            dataset_fingerprint=caption_records_fingerprint(records),
+            protected_phrases=("trigger",),
+            max_tokens=7,
+            max_pairs=5,
+        )
+
+        first = SFADStatisticsBuilder(lambda: iter(records)).build(spec)
+        second = SFADStatisticsBuilder(lambda: iter(records)).build(spec)
+
+        self.assertEqual(first.to_dict(), second.to_dict())
+        self.assertLessEqual(len(first.statistics.token_counts), 7)
+        self.assertLessEqual(len(first.statistics.pair_counts), 5)
+        self.assertEqual(first.statistics.caption_count, 100)
+
+    def test_protected_tokens_can_fill_the_entire_token_budget(self):
+        records = (("sample", "trigger portrait landscape"),)
+        spec = SFADStatisticsSpec(
+            dataset_fingerprint=caption_records_fingerprint(records),
+            protected_phrases=("trigger",),
+            max_tokens=1,
+            max_pairs=1,
+        )
+
+        artifact = SFADStatisticsBuilder(lambda: iter(records)).build(spec)
+
+        self.assertEqual(dict(artifact.statistics.token_counts), {"trigger": 1})
+
+    def test_atomic_round_trip_rejects_corruption_and_wrong_spec(self):
+        artifact = SFADStatisticsBuilder(lambda: iter(self.records())).build(self.spec())
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "sfad-statistics.json"
+            with mock.patch("simpletuner.helpers.training.sfad.os.replace", wraps=os.replace) as replace:
+                artifact.write_atomic(destination)
+            self.assertEqual(replace.call_count, 1)
+            self.assertFalse(any(path.suffix == ".tmp" for path in destination.parent.iterdir()))
+            self.assertEqual(SFADStatisticsArtifact.load(destination, expected_spec=self.spec()), artifact)
+
+            with self.assertRaisesRegex(SFADStatisticsCorruptionError, "spec"):
+                SFADStatisticsArtifact.load(destination, expected_spec=self.spec(case_sensitive=True))
+            destination.write_text('{"truncated":', encoding="utf-8")
+            with self.assertRaises(SFADStatisticsCorruptionError):
+                SFADStatisticsArtifact.load(destination, expected_spec=self.spec())
+
+    def test_build_or_load_invalidates_corrupt_cache(self):
+        calls = 0
+
+        def records():
+            nonlocal calls
+            calls += 1
+            return iter(self.records())
+
+        builder = SFADStatisticsBuilder(records)
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "stats.json"
+            destination.write_text("not-json", encoding="utf-8")
+            artifact = builder.build_or_load(destination, self.spec())
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(artifact.statistics.caption_count, 3)
+
+    def test_distributed_build_runs_only_on_rank_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "stats.json"
+            main_waits = []
+            main = SimpleNamespace(is_main_process=True, wait_for_everyone=lambda: main_waits.append("wait"))
+            calls = []
+            builder = SFADStatisticsBuilder(lambda: calls.append("build") or iter(self.records()))
+            expected = builder.build_distributed(destination, self.spec(), accelerator=main)
+
+            worker_calls = []
+            worker_waits = []
+            worker = SimpleNamespace(is_main_process=False, wait_for_everyone=lambda: worker_waits.append("wait"))
+            actual = SFADStatisticsBuilder(
+                lambda: worker_calls.append("build") or iter(self.records())
+            ).build_distributed(destination, self.spec(), accelerator=worker)
+
+        self.assertEqual(expected, actual)
+        self.assertEqual(calls, ["build", "build"])
+        self.assertEqual(worker_calls, [])
+        self.assertEqual(main_waits, ["wait"])
+        self.assertEqual(worker_waits, ["wait"])
+
+    def test_heartbeat_is_emitted_at_least_every_thirty_seconds_without_caption_text(self):
+        ticks = iter((0.0, 31.0, 62.0, 93.0, 124.0, 155.0, 186.0, 217.0, 248.0, 279.0))
+        events = []
+        builder = SFADStatisticsBuilder(
+            lambda: iter(self.records()),
+            clock=lambda: next(ticks),
+            heartbeat=events.append,
+            heartbeat_interval_seconds=30.0,
+        )
+
+        builder.build(self.spec())
+
+        self.assertGreaterEqual(len(events), 2)
+        self.assertTrue(all("caption" not in event and "text" not in event for event in events))
+        elapsed = [event["elapsed"] for event in events]
+        self.assertTrue(all(second - first <= 31.0 for first, second in zip(elapsed, elapsed[1:])))
 
 
 class ProtectedPhraseMatcherTests(unittest.TestCase):

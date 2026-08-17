@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
@@ -13,6 +14,12 @@ from simpletuner.helpers.data_backend.base import BaseDataBackend
 from simpletuner.helpers.metadata.backends.base import MetadataBackend
 from simpletuner.helpers.metadata.captions import CaptionRecord, normalize_caption_text
 from simpletuner.helpers.training.multi_process import should_log
+from simpletuner.helpers.training.sfad import (
+    SFADStatisticsArtifact,
+    SFADStatisticsBuilder,
+    SFADStatisticsSpec,
+    caption_records_fingerprint,
+)
 from simpletuner.helpers.training.state_tracker import StateTracker
 
 logger = logging.getLogger("CaptionMetadataBackend")
@@ -565,6 +572,41 @@ class CaptionMetadataBackend(MetadataBackend):
         if not self._ordered_ids:
             self.load_image_metadata()
         return list(self._ordered_ids)
+
+    def build_sfad_statistics(
+        self,
+        *,
+        protected_phrases: Sequence[str],
+        cache_dir: Union[str, Path],
+        case_sensitive: bool = False,
+        max_tokens: int = 4096,
+        max_pairs: int = 65536,
+        streaming_manifest: Optional[Any] = None,
+        refresh: bool = False,
+        heartbeat=None,
+    ) -> SFADStatisticsArtifact:
+        """Build or load bounded statistics from this backend's finite caption selection."""
+        records = tuple((record.metadata_id, record.caption_text) for record in self.iter_records())
+        manifest_fingerprint = None
+        if streaming_manifest is not None:
+            manifest_fingerprint = getattr(streaming_manifest, "manifest_checksum", None) or getattr(
+                streaming_manifest, "spec_fingerprint", None
+            )
+        spec = SFADStatisticsSpec(
+            dataset_fingerprint=caption_records_fingerprint(records),
+            protected_phrases=tuple(protected_phrases),
+            case_sensitive=case_sensitive,
+            max_tokens=max_tokens,
+            max_pairs=max_pairs,
+            streaming_manifest_fingerprint=manifest_fingerprint,
+        )
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(self.id)).strip("-.") or "captions"
+        destination = Path(cache_dir) / f"{safe_id}-{spec.fingerprint()}.json"
+        builder = SFADStatisticsBuilder(lambda: iter(records), heartbeat=heartbeat)
+        accelerator = self.accelerator
+        if accelerator is not None and hasattr(accelerator, "is_main_process"):
+            return builder.build_distributed(destination, spec, accelerator=accelerator, refresh=refresh)
+        return builder.build_or_load(destination, spec, refresh=refresh)
 
     @property
     def supported_extensions(self) -> Sequence[str]:

@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import itertools
 import json
 import math
+import os
+import time
 import unicodedata
+import uuid
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 
 SFAD_POLICY_VERSION = 1
+SFAD_STATISTICS_SCHEMA_VERSION = 1
+
+
+class SFADStatisticsCorruptionError(RuntimeError):
+    """Raised when a cached sFAD statistics artifact cannot be trusted."""
 
 
 def _normalize(value: str, *, case_sensitive: bool) -> str:
@@ -141,6 +151,314 @@ class CaptionStatistics:
 
     def fingerprint(self) -> str:
         return _canonical_hash(self.to_dict())
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, CaptionStatistics) and self.to_dict() == other.to_dict()
+
+
+def caption_records_fingerprint(records: Iterable[tuple[str, str]]) -> str:
+    """Fingerprint ordered caption identities and content without retaining raw captions."""
+    digest = hashlib.sha256()
+    digest.update(f"sfad-caption-records-v{SFAD_STATISTICS_SCHEMA_VERSION}\0".encode("ascii"))
+    for sample_id, caption in records:
+        for value in (str(sample_id), str(caption or "")):
+            encoded = value.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class SFADStatisticsSpec:
+    """All inputs that determine a reusable sFAD statistics artifact."""
+
+    dataset_fingerprint: str
+    protected_phrases: tuple[str, ...] = ()
+    case_sensitive: bool = False
+    max_tokens: int = 4096
+    max_pairs: int = 65536
+    policy_version: int = SFAD_POLICY_VERSION
+    tokenizer_normalization: str = "NFKC"
+    streaming_manifest_fingerprint: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dataset_fingerprint, str) or len(self.dataset_fingerprint) != 64:
+            raise ValueError("sFAD dataset_fingerprint must be a SHA-256 hex digest")
+        if any(character not in "0123456789abcdef" for character in self.dataset_fingerprint.lower()):
+            raise ValueError("sFAD dataset_fingerprint must be a SHA-256 hex digest")
+        if isinstance(self.policy_version, bool) or not isinstance(self.policy_version, int) or self.policy_version <= 0:
+            raise ValueError("sFAD policy_version must be a positive integer")
+        if self.tokenizer_normalization != "NFKC":
+            raise ValueError("sFAD tokenizer_normalization must be NFKC")
+        for name, value in (("max_tokens", self.max_tokens), ("max_pairs", self.max_pairs)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"sFAD {name} must be a positive integer")
+        if self.streaming_manifest_fingerprint is not None:
+            value = self.streaming_manifest_fingerprint
+            if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value.lower()):
+                raise ValueError("sFAD streaming_manifest_fingerprint must be a SHA-256 hex digest")
+        object.__setattr__(self, "dataset_fingerprint", self.dataset_fingerprint.lower())
+        object.__setattr__(self, "protected_phrases", tuple(str(value) for value in self.protected_phrases))
+        if self.streaming_manifest_fingerprint is not None:
+            object.__setattr__(self, "streaming_manifest_fingerprint", self.streaming_manifest_fingerprint.lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dataset_fingerprint": self.dataset_fingerprint,
+            "protected_phrases": list(self.protected_phrases),
+            "case_sensitive": self.case_sensitive,
+            "max_tokens": self.max_tokens,
+            "max_pairs": self.max_pairs,
+            "policy_version": self.policy_version,
+            "tokenizer_normalization": self.tokenizer_normalization,
+            "streaming_manifest_fingerprint": self.streaming_manifest_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "SFADStatisticsSpec":
+        try:
+            values = dict(payload)
+            values["protected_phrases"] = tuple(values.get("protected_phrases", ()))
+            return cls(**values)
+        except Exception as error:
+            raise SFADStatisticsCorruptionError("invalid sFAD statistics spec") from error
+
+    def fingerprint(self) -> str:
+        return _canonical_hash(self.to_dict())
+
+
+@dataclass(frozen=True, slots=True)
+class SFADStatisticsArtifact:
+    spec: SFADStatisticsSpec
+    statistics: CaptionStatistics
+
+    def _payload_without_checksum(self) -> dict[str, Any]:
+        return {
+            "schema_version": SFAD_STATISTICS_SCHEMA_VERSION,
+            "spec_fingerprint": self.spec.fingerprint(),
+            "spec": self.spec.to_dict(),
+            "statistics": self.statistics.to_dict(),
+        }
+
+    def checksum(self) -> str:
+        return _canonical_hash(self._payload_without_checksum())
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload_without_checksum()
+        payload["checksum"] = self.checksum()
+        return payload
+
+    @classmethod
+    def from_dict(
+        cls, payload: Mapping[str, Any], *, expected_spec: Optional[SFADStatisticsSpec] = None
+    ) -> "SFADStatisticsArtifact":
+        try:
+            if payload.get("schema_version") != SFAD_STATISTICS_SCHEMA_VERSION:
+                raise SFADStatisticsCorruptionError("unsupported sFAD statistics schema")
+            spec = SFADStatisticsSpec.from_dict(payload["spec"])
+            if payload.get("spec_fingerprint") != spec.fingerprint():
+                raise SFADStatisticsCorruptionError("sFAD statistics spec fingerprint is invalid")
+            if expected_spec is not None and spec != expected_spec:
+                raise SFADStatisticsCorruptionError("sFAD statistics spec does not match the requested inputs")
+            statistics = CaptionStatistics.from_dict(payload["statistics"])
+            artifact = cls(spec=spec, statistics=statistics)
+            if payload.get("checksum") != artifact.checksum():
+                raise SFADStatisticsCorruptionError("sFAD statistics checksum is invalid")
+            return artifact
+        except SFADStatisticsCorruptionError:
+            raise
+        except Exception as error:
+            raise SFADStatisticsCorruptionError("sFAD statistics artifact is invalid") from error
+
+    @classmethod
+    def load(
+        cls, path: str | Path, *, expected_spec: Optional[SFADStatisticsSpec] = None
+    ) -> "SFADStatisticsArtifact":
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise
+        except Exception as error:
+            raise SFADStatisticsCorruptionError("sFAD statistics cache is not valid JSON") from error
+        if not isinstance(payload, Mapping):
+            raise SFADStatisticsCorruptionError("sFAD statistics cache root must be an object")
+        return cls.from_dict(payload, expected_spec=expected_spec)
+
+    def write_atomic(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, destination)
+            os.chmod(destination, 0o600)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class _BoundedCounter:
+    """Deterministic Space-Saving counter with a strict key bound."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.counts: dict[Any, int] = {}
+        self._heap: list[tuple[int, str, Any]] = []
+
+    @staticmethod
+    def _sort_key(key: Any) -> str:
+        return json.dumps(key, ensure_ascii=False, separators=(",", ":"))
+
+    def _push(self, key: Any) -> None:
+        heapq.heappush(self._heap, (self.counts[key], self._sort_key(key), key))
+
+    def _minimum(self) -> tuple[Any, int]:
+        while self._heap:
+            count, _sort_key, key = heapq.heappop(self._heap)
+            if self.counts.get(key) == count:
+                return key, count
+        raise RuntimeError("bounded counter heap is empty")
+
+    def observe(self, key: Any) -> None:
+        if self.limit == 0:
+            return
+        if key in self.counts:
+            self.counts[key] += 1
+            self._push(key)
+            return
+        if len(self.counts) < self.limit:
+            self.counts[key] = 1
+            self._push(key)
+            return
+        discarded, minimum = self._minimum()
+        del self.counts[discarded]
+        self.counts[key] = minimum + 1
+        self._push(key)
+
+
+class SFADStatisticsBuilder:
+    """Build bounded statistics from a repeatable finite caption record source."""
+
+    def __init__(
+        self,
+        caption_factory: Callable[[], Iterable[tuple[str, str]]],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        heartbeat: Optional[Callable[[dict[str, Any]], None]] = None,
+        heartbeat_interval_seconds: float = 30.0,
+    ) -> None:
+        if heartbeat_interval_seconds <= 0:
+            raise ValueError("sFAD heartbeat_interval_seconds must be positive")
+        self.caption_factory = caption_factory
+        self.clock = clock
+        self.heartbeat = heartbeat
+        self.heartbeat_interval_seconds = float(heartbeat_interval_seconds)
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if self.heartbeat is None:
+            return
+        public = {key: event[key] for key in ("event", "pass", "processed", "elapsed") if key in event}
+        try:
+            self.heartbeat(public)
+        except Exception:
+            # Progress callbacks must never expose or interrupt private-caption processing.
+            return
+
+    def _iter_with_heartbeat(
+        self, records: Iterable[tuple[str, str]], *, pass_number: int, started: float
+    ) -> Iterator[tuple[str, str]]:
+        last = started
+        processed = 0
+        for sample_id, caption in records:
+            processed += 1
+            now = self.clock()
+            if now - last >= self.heartbeat_interval_seconds:
+                self._emit(
+                    {"event": "progress", "pass": pass_number, "processed": processed, "elapsed": now - started}
+                )
+                last = now
+            yield str(sample_id), str(caption or "")
+
+    @staticmethod
+    def _protected_tokens(spec: SFADStatisticsSpec) -> set[str]:
+        matcher = ProtectedPhraseMatcher(spec.protected_phrases, case_sensitive=spec.case_sensitive)
+        return {
+            token.normalized
+            for phrase in matcher.phrases
+            for token in _caption_tokens(phrase, case_sensitive=spec.case_sensitive)
+        }
+
+    def build(self, spec: SFADStatisticsSpec) -> SFADStatisticsArtifact:
+        started = self.clock()
+        protected = self._protected_tokens(spec)
+        if len(protected) > spec.max_tokens:
+            raise ValueError("sFAD max_tokens must accommodate every protected trigger token")
+        candidates = _BoundedCounter(spec.max_tokens - len(protected))
+        for _sample_id, caption in self._iter_with_heartbeat(
+            self.caption_factory(), pass_number=1, started=started
+        ):
+            unique = {token.normalized for token in _caption_tokens(caption, case_sensitive=spec.case_sensitive)}
+            for token in sorted(unique - protected):
+                candidates.observe(token)
+        selected = protected | set(candidates.counts)
+
+        token_counts: Counter[str] = Counter()
+        pair_counter = _BoundedCounter(spec.max_pairs)
+        caption_count = 0
+        for _sample_id, caption in self._iter_with_heartbeat(
+            self.caption_factory(), pass_number=2, started=started
+        ):
+            caption_count += 1
+            unique = sorted(
+                {
+                    token.normalized
+                    for token in _caption_tokens(caption, case_sensitive=spec.case_sensitive)
+                    if token.normalized in selected
+                }
+            )
+            token_counts.update(unique)
+            for pair in itertools.combinations(unique, 2):
+                pair_counter.observe(pair)
+
+        statistics = CaptionStatistics(case_sensitive=spec.case_sensitive)
+        statistics.caption_count = caption_count
+        statistics.token_counts = token_counts
+        statistics.pair_counts = Counter(pair_counter.counts)
+        finished = self.clock()
+        self._emit({"event": "complete", "pass": 2, "processed": caption_count, "elapsed": finished - started})
+        return SFADStatisticsArtifact(spec=spec, statistics=statistics)
+
+    def build_or_load(
+        self, destination: str | Path, spec: SFADStatisticsSpec, *, refresh: bool = False
+    ) -> SFADStatisticsArtifact:
+        path = Path(destination)
+        if path.exists() and not refresh:
+            try:
+                return SFADStatisticsArtifact.load(path, expected_spec=spec)
+            except SFADStatisticsCorruptionError:
+                pass
+        artifact = self.build(spec)
+        artifact.write_atomic(path)
+        return artifact
+
+    def build_distributed(
+        self,
+        destination: str | Path,
+        spec: SFADStatisticsSpec,
+        *,
+        accelerator: Any,
+        refresh: bool = False,
+    ) -> SFADStatisticsArtifact:
+        if bool(getattr(accelerator, "is_main_process", False)):
+            self.build_or_load(destination, spec, refresh=refresh)
+        wait = getattr(accelerator, "wait_for_everyone", None)
+        if callable(wait):
+            wait()
+        return SFADStatisticsArtifact.load(destination, expected_spec=spec)
 
 
 @dataclass(frozen=True, slots=True)
