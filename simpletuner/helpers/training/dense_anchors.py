@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -18,6 +20,14 @@ from simpletuner.helpers.training.auxiliary_cache import (
     CacheCorruptionError,
     ProgressHeartbeat,
 )
+from simpletuner.helpers.training.auxiliary_schedule import (
+    SAPIENS2_DENSE_INTERVAL,
+    SAPIENS2_DENSE_PRIORITY,
+    SAPIENS2_IDENTITY_PRIORITY,
+    AuxiliarySchedule,
+    PeriodicAuxiliary,
+)
+from simpletuner.helpers.training.identity_anchor import decode_clean_latents, estimate_clean_latents
 from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS, Sapiens2DenseAssetSpec
 
 
@@ -122,7 +132,7 @@ class DenseTaskAdapter:
     ) -> torch.Tensor:
         self._validate_map(prediction, name="prediction")
         target_size = tuple(target.shape[-2:])
-        prediction = self._resize_prediction(prediction, target_size)
+        prediction = self.resize_prediction(prediction, target_size)
         valid = self.valid_mask(target, mask=mask).to(device=prediction.device)
 
         if self.task is DenseTask.SEG:
@@ -144,12 +154,12 @@ class DenseTaskAdapter:
         return _masked_mean(values, valid)
 
     def target_from_output(self, output: Any, *, output_size: tuple[int, int]) -> torch.Tensor:
-        prediction = self._resize_prediction(self.extract(output), output_size)
+        prediction = self.resize_prediction(self.extract(output), output_size)
         if self.task is DenseTask.SEG:
             return prediction.argmax(dim=1).to(dtype=torch.long)
         return prediction
 
-    def _resize_prediction(self, prediction: torch.Tensor, target_size: tuple[int, int]) -> torch.Tensor:
+    def resize_prediction(self, prediction: torch.Tensor, target_size: tuple[int, int]) -> torch.Tensor:
         if tuple(prediction.shape[-2:]) != target_size:
             prediction = F.interpolate(
                 prediction,
@@ -206,6 +216,16 @@ DENSE_TASK_ADAPTERS = {task: DenseTaskAdapter(task) for task in DENSE_TASK_ORDER
 
 DENSE_TARGET_CACHE_SCHEMA_VERSION = 1
 DENSE_PREPROCESS_VERSION = "transformers-sapiens2-5.15-v1"
+
+
+def dense_sample_id(data_backend_id: str, source_identifier: str) -> str:
+    """Return a stable lookup ID without exposing the backend name or source path."""
+
+    backend = str(data_backend_id).strip()
+    source = str(source_identifier).strip()
+    if not backend or not source:
+        raise ValueError("dense sample IDs require a data backend and source identifier")
+    return hashlib.sha256(f"{backend}\0{source}".encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +334,10 @@ class Sapiens2DenseTeacher:
             output = self.model(pixel_values=self.preprocess(image))
             target = self.adapter.target_from_output(output, output_size=output_size)
         return target.detach().to(device="cpu").requires_grad_(False)
+
+    def prediction(self, images: torch.Tensor, *, output_size: tuple[int, int]) -> torch.Tensor:
+        output = self.model(pixel_values=self.preprocess(images))
+        return self.adapter.resize_prediction(self.adapter.extract(output), output_size)
 
 
 class Sapiens2DenseTeacherManager:
@@ -664,3 +688,279 @@ def _resize_and_pad(images: torch.Tensor, target_size: tuple[int, int]) -> torch
     pad_left = (target_width - resized_width) // 2
     pad_right = target_width - resized_width - pad_left
     return F.pad(resized, (pad_left, pad_right, pad_top, pad_bottom))
+
+
+class DenseAnchorRegularizer:
+    """Run one scheduled frozen dense teacher on a differentiable decoded-x0 image."""
+
+    def __init__(
+        self,
+        *,
+        teacher_manager,
+        tasks: Sequence[DenseTask | str] = DENSE_TASK_ORDER,
+        task_weights: Mapping[str, float] | None = None,
+        weight: float = 0.02,
+        every_n_steps: int = SAPIENS2_DENSE_INTERVAL,
+        start_step: int = 0,
+        end_step: int = 0,
+        decode_mode: str = "tae",
+        keep_loaded: bool = False,
+        local_files_only: bool = False,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self.teacher_manager = teacher_manager
+        self.tasks = tuple(DenseTask(task) for task in tasks)
+        if not self.tasks or len(self.tasks) != len(set(self.tasks)):
+            raise ValueError("dense anchor tasks must be a non-empty unique sequence")
+        self.weight = float(weight)
+        if self.weight < 0:
+            raise ValueError("dense anchor weight must be non-negative")
+        supplied_weights = task_weights or {}
+        self.task_weights = {
+            task: float(supplied_weights.get(task.value, supplied_weights.get(task, 1.0))) for task in self.tasks
+        }
+        if any(value < 0 for value in self.task_weights.values()):
+            raise ValueError("dense anchor task weights must be non-negative")
+        self.every_n_steps = int(every_n_steps)
+        if self.every_n_steps <= 0:
+            raise ValueError("dense anchor cadence must be positive")
+        self.start_step = int(start_step)
+        self.end_step = int(end_step)
+        if self.start_step < 0 or self.end_step < 0 or (self.end_step and self.end_step < self.start_step):
+            raise ValueError("dense anchor start/end steps are invalid")
+        if decode_mode not in {"tae", "vae"}:
+            raise ValueError("dense anchor decode_mode must be 'tae' or 'vae'")
+        self.decode_mode = decode_mode
+        self.keep_loaded = bool(keep_loaded)
+        self.local_files_only = bool(local_files_only)
+        self.clock = clock
+        self.enabled = bool(self.weight > 0 and any(self.task_weights.values()))
+
+    def close(self) -> None:
+        self.teacher_manager.unload()
+
+    @staticmethod
+    def _task_value(mapping: Mapping | None, task: DenseTask):
+        if not isinstance(mapping, Mapping):
+            return None
+        value = mapping.get(task.value)
+        return mapping.get(task) if value is None else value
+
+    def _load_teacher(self, task: DenseTask, device: torch.device):
+        resident = getattr(self.teacher_manager, "teacher", None)
+        if resident is not None and getattr(getattr(resident, "asset", None), "task", None) != task.value:
+            self.teacher_manager.unload()
+        return self.teacher_manager.load(
+            spec=SAPIENS2_DENSE_1B_ASSETS[task.value],
+            device=device,
+            local_files_only=self.local_files_only,
+        )
+
+    def _unload_after_backward(self, images: torch.Tensor, metrics: dict[str, Any]) -> None:
+        if self.keep_loaded:
+            metrics["sapiens2_dense/unload_pending"] = 0.0
+            return
+        if not images.requires_grad:
+            self.teacher_manager.unload()
+            raise RuntimeError("decoded x0 does not require gradients for Sapiens2 dense anchoring")
+
+        metrics["sapiens2_dense/unload_pending"] = 1.0
+
+        def unload(gradient):
+            started = self.clock()
+            self.teacher_manager.unload()
+            metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
+            metrics["sapiens2_dense/unload_pending"] = 0.0
+            return gradient
+
+        images.register_hook(unload)
+
+    def compute_loss(
+        self,
+        *,
+        task: DenseTask | str,
+        foundation,
+        model_output: Mapping,
+        prepared_batch: Mapping,
+        optimizer_step: int,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        task = DenseTask(task)
+        if task not in self.tasks or self.task_weights[task] <= 0:
+            raise RuntimeError(f"scheduled Sapiens2 dense task {task.value} is not enabled")
+        target = self._task_value(prepared_batch.get("sapiens2_dense_targets"), task)
+        mask = self._task_value(prepared_batch.get("sapiens2_dense_masks"), task)
+        if not torch.is_tensor(target):
+            self.close()
+            raise RuntimeError(f"Sapiens2 dense task {task.value} requires a cached target for every batch sample")
+
+        clean_latents = estimate_clean_latents(
+            foundation=foundation,
+            prepared_batch=prepared_batch,
+            model_output=model_output,
+        )
+        decode_started = self.clock()
+        images = decode_clean_latents(
+            foundation=foundation,
+            clean_latents=clean_latents,
+            decode_mode=self.decode_mode,
+        )
+        decode_seconds = max(0.0, self.clock() - decode_started)
+
+        load_started = self.clock()
+        teacher = self._load_teacher(task, images.device)
+        load_seconds = max(0.0, self.clock() - load_started)
+        if any(parameter.requires_grad for parameter in teacher.model.parameters()):
+            self.close()
+            raise RuntimeError("Sapiens2 dense teacher parameters must remain frozen")
+
+        metrics: dict[str, Any] = {
+            "sapiens2_dense/running": 1.0,
+            "sapiens2_dense/task_index": float(self.tasks.index(task)),
+            f"sapiens2_dense/task_{task.value}": 1.0,
+            "sapiens2_dense/optimizer_step": float(optimizer_step),
+            "sapiens2_dense/weight": self.weight,
+            f"sapiens2_dense/{task.value}_weight": self.task_weights[task],
+            "sapiens2_dense/cache_hit_rate": float(prepared_batch.get("sapiens2_dense_cache_hit_rate", 1.0)),
+            "sapiens2_dense/decode_seconds": decode_seconds,
+            "sapiens2_dense/load_seconds": load_seconds,
+            "sapiens2_dense/unload_seconds": 0.0,
+            "sapiens2_dense/saved_tensor_cpu_offload": float(images.device.type == "cuda"),
+        }
+        try:
+            teacher_started = self.clock()
+            saved_tensor_context = (
+                torch.autograd.graph.save_on_cpu(pin_memory=True) if images.device.type == "cuda" else nullcontext()
+            )
+            with saved_tensor_context:
+                prediction = teacher.prediction(images, output_size=tuple(target.shape[-2:]))
+            metrics["sapiens2_dense/teacher_seconds"] = max(0.0, self.clock() - teacher_started)
+            loss_started = self.clock()
+            raw_loss = DENSE_TASK_ADAPTERS[task].loss(prediction, target, mask=mask)
+            metrics["sapiens2_dense/loss_seconds"] = max(0.0, self.clock() - loss_started)
+            loss = raw_loss * self.weight * self.task_weights[task]
+        except BaseException:
+            self.close()
+            raise
+        if not torch.isfinite(loss):
+            self.close()
+            raise FloatingPointError(f"Sapiens2 dense {task.value} loss is non-finite")
+
+        metrics[f"sapiens2_dense/{task.value}_raw_loss"] = float(raw_loss.detach())
+        metrics[f"sapiens2_dense/{task.value}_loss"] = float(loss.detach())
+        allocated_mb = reserved_mb = 0.0
+        if images.device.type == "cuda" and torch.cuda.is_available():
+            allocated_mb = float(torch.cuda.max_memory_allocated(images.device) / (1024 * 1024))
+            reserved_mb = float(torch.cuda.max_memory_reserved(images.device) / (1024 * 1024))
+        metrics["sapiens2_dense/peak_allocated_mb"] = allocated_mb
+        metrics["sapiens2_dense/peak_reserved_mb"] = reserved_mb
+        self._unload_after_backward(images, metrics)
+        return loss, metrics
+
+
+class Sapiens2AnchorCoordinator:
+    """Dispatch identity and rotating dense anchors through one collision-safe queue."""
+
+    def __init__(self, *, identity_regularizer=None, dense_regularizer: DenseAnchorRegularizer | None = None) -> None:
+        self.identity_regularizer = identity_regularizer
+        self.dense_regularizer = dense_regularizer
+        tasks = []
+        if identity_regularizer is not None and identity_regularizer.enabled:
+            tasks.append(
+                PeriodicAuxiliary(
+                    "sapiens2_identity",
+                    identity_regularizer.every_n_steps,
+                    SAPIENS2_IDENTITY_PRIORITY,
+                    start_step=identity_regularizer.start_step,
+                    end_step=identity_regularizer.end_step,
+                )
+            )
+        if dense_regularizer is not None and dense_regularizer.enabled:
+            tasks.append(
+                PeriodicAuxiliary(
+                    "sapiens2_dense",
+                    dense_regularizer.every_n_steps,
+                    SAPIENS2_DENSE_PRIORITY,
+                    variants=tuple(task.value for task in dense_regularizer.tasks),
+                    start_step=dense_regularizer.start_step,
+                    end_step=dense_regularizer.end_step,
+                )
+            )
+        self.schedule = AuxiliarySchedule(tasks, max_events_per_step=1)
+        self.enabled = bool(tasks)
+
+    def state_dict(self) -> dict:
+        return {"schema_version": 1, "schedule": self.schedule.state_dict()}
+
+    def load_state_dict(self, state: Mapping) -> None:
+        if not isinstance(state, Mapping) or state.get("schema_version") != 1:
+            raise ValueError("unsupported Sapiens2 anchor coordinator state")
+        self.schedule.load_state_dict(state.get("schedule"))
+
+    def load_legacy_identity_state(self, state: Mapping) -> None:
+        legacy_schedule = state.get("schedule") if isinstance(state, Mapping) else None
+        if not isinstance(legacy_schedule, Mapping):
+            raise ValueError("legacy identity anchor state is malformed")
+        last_step = legacy_schedule.get("last_optimizer_step")
+        current = self.schedule.state_dict()
+        current["last_optimizer_step"] = last_step
+        self.schedule.load_state_dict(current)
+
+    def compute_loss(
+        self,
+        *,
+        foundation,
+        model_output: Mapping,
+        prepared_batch: Mapping,
+        global_step: int,
+        optimizer_step_boundary: bool,
+    ) -> tuple[torch.Tensor | None, dict[str, Any]]:
+        optimizer_step = int(global_step) + 1
+        events = self.schedule.due_events(
+            optimizer_step,
+            optimizer_step_completed=bool(optimizer_step_boundary),
+        )
+        if not events:
+            return None, {
+                "sapiens2_anchor/running": 0.0,
+                "sapiens2_anchor/optimizer_step": float(optimizer_step),
+                "sapiens2_anchor/pending_events": float(len(self.schedule.pending_events)),
+            }
+        event = events[0]
+        if event.name == "sapiens2_identity":
+            if self.dense_regularizer is not None:
+                self.dense_regularizer.close()
+            loss, metrics = self.identity_regularizer.compute_loss(
+                foundation=foundation,
+                model_output=model_output,
+                prepared_batch=prepared_batch,
+                global_step=global_step,
+                optimizer_step_boundary=optimizer_step_boundary,
+                event_due=True,
+            )
+        elif event.name == "sapiens2_dense" and event.variant is not None:
+            if self.identity_regularizer is not None:
+                self.identity_regularizer.teacher.offload()
+            loss, metrics = self.dense_regularizer.compute_loss(
+                task=DenseTask(event.variant),
+                foundation=foundation,
+                model_output=model_output,
+                prepared_batch=prepared_batch,
+                optimizer_step=optimizer_step,
+            )
+        else:
+            raise RuntimeError(f"unknown Sapiens2 auxiliary event {event.name!r}")
+        if metrics is None:
+            metrics = {}
+        elif not isinstance(metrics, dict):
+            metrics = dict(metrics)
+        metrics.update(
+            {
+                "sapiens2_anchor/running": 1.0,
+                "sapiens2_anchor/event_due_step": float(event.due_step),
+                "sapiens2_anchor/event_lag_steps": float(optimizer_step - event.due_step),
+                "sapiens2_anchor/event_identity": float(event.name == "sapiens2_identity"),
+                "sapiens2_anchor/event_dense": float(event.name == "sapiens2_dense"),
+                "sapiens2_anchor/pending_events": float(len(self.schedule.pending_events)),
+            }
+        )
+        return loss, metrics

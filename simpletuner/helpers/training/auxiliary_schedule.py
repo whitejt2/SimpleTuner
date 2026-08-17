@@ -22,6 +22,8 @@ class PeriodicAuxiliary:
     priority: int
     enabled: bool = True
     variants: tuple[str, ...] = ()
+    start_step: int = 0
+    end_step: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -36,9 +38,20 @@ class PeriodicAuxiliary:
         if len(variants) != len(set(variants)):
             raise ValueError("variants must be unique")
         object.__setattr__(self, "variants", variants)
+        if (
+            isinstance(self.start_step, bool)
+            or not isinstance(self.start_step, int)
+            or self.start_step < 0
+            or isinstance(self.end_step, bool)
+            or not isinstance(self.end_step, int)
+            or self.end_step < 0
+            or (self.end_step and self.end_step < self.start_step)
+        ):
+            raise ValueError("start_step and end_step must define a valid non-negative window")
 
     def is_due(self, global_step: int) -> bool:
-        return self.enabled and global_step > 0 and global_step % self.every_n_steps == 0
+        within_window = global_step >= self.start_step and (self.end_step == 0 or global_step <= self.end_step)
+        return self.enabled and within_window and global_step > 0 and global_step % self.every_n_steps == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +178,8 @@ class AuxiliarySchedule:
             "priority": task.priority,
             "enabled": task.enabled,
             "variants": list(task.variants),
+            "start_step": task.start_step,
+            "end_step": task.end_step,
         }
 
     def state_dict(self) -> dict:
@@ -188,7 +203,15 @@ class AuxiliarySchedule:
         expected_tasks = [self._task_payload(task) for task in self._tasks]
         stored_tasks = state.get("tasks")
         if schema_version == 1 and isinstance(stored_tasks, list):
-            stored_tasks = [dict(task, variants=list(task.get("variants", ()))) for task in stored_tasks]
+            stored_tasks = [
+                dict(
+                    task,
+                    variants=list(task.get("variants", ())),
+                    start_step=task.get("start_step", 0),
+                    end_step=task.get("end_step", 0),
+                )
+                for task in stored_tasks
+            ]
         if stored_tasks != expected_tasks:
             raise ValueError("auxiliary task configuration differs from checkpoint state")
 

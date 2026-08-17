@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -12,12 +13,17 @@ from simpletuner.helpers.training.dense_anchors import (
     DENSE_TASK_ORDER,
     DenseTask,
     DenseTaskAdapter,
+    DenseAnchorRegularizer,
     DenseTargetPreflight,
     DenseTargetRequest,
+    DenseTargetSet,
+    Sapiens2AnchorCoordinator,
     Sapiens2DensePreprocessSpec,
     Sapiens2DenseTeacherManager,
+    dense_sample_id,
 )
 from simpletuner.helpers.training.auxiliary_cache import AtomicTensorCache
+from simpletuner.helpers.models.common import ImageModelFoundation, PredictionTypes
 from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_DENSE_1B_ASSETS,
     Sapiens2DenseAssetSpec,
@@ -430,6 +436,320 @@ class DenseTeacherManagerTests(unittest.TestCase):
         self.assertEqual(2, len(loaded))
         self.assertEqual([True, True], cleared)
         self.assertIsNone(manager.teacher)
+
+
+class DifferentiableDenseTeacher:
+    def __init__(self, task):
+        self.asset = SAPIENS2_DENSE_1B_ASSETS[task.value]
+        self.task = task
+        self.model = torch.nn.Conv2d(3, 3, 1, bias=False)
+        self.model.weight.data.zero_()
+        self.model.weight.data[0, 0, 0, 0] = 0.25
+        self.model.weight.data[1, 1, 0, 0] = 0.5
+        self.model.weight.data[2, 2, 0, 0] = 0.75
+        self.model.requires_grad_(False)
+
+    def prediction(self, images, *, output_size):
+        base = self.model(images)
+        base = torch.nn.functional.interpolate(base, size=output_size, mode="bilinear", align_corners=False)
+        if self.task is DenseTask.POSE:
+            return base.mean(dim=1, keepdim=True).repeat(1, 308, 1, 1)
+        if self.task is DenseTask.SEG:
+            return torch.cat([base.mean(dim=1, keepdim=True) * (index + 1) for index in range(29)], dim=1)
+        if self.task is DenseTask.NORMAL:
+            return torch.nn.functional.normalize(base, dim=1)
+        if self.task is DenseTask.POINTMAP:
+            return base + 0.5
+        return base[:, :1].sigmoid()
+
+
+class DifferentiableDenseManager:
+    def __init__(self):
+        self.teacher = None
+        self.created = []
+        self.unloaded = []
+
+    def load(self, *, spec, device, local_files_only=False):
+        del local_files_only
+        if self.teacher is not None and self.teacher.asset.task != spec.task:
+            raise RuntimeError("wrong resident task")
+        if self.teacher is None:
+            self.teacher = DifferentiableDenseTeacher(DenseTask(spec.task))
+            self.teacher.model.to(device)
+            self.created.append(self.teacher)
+        return self.teacher
+
+    def unload(self):
+        if self.teacher is not None:
+            self.unloaded.append(self.teacher.asset.task)
+        self.teacher = None
+
+
+class FakeDenseDecoder:
+    device = torch.device("cpu")
+    dtype = torch.float32
+
+    def decode_differentiable(self, latents):
+        return latents.sigmoid()
+
+
+class FakeDenseFoundation:
+    PREDICTION_TYPE = PredictionTypes.SAMPLE
+
+    def __init__(self):
+        self.accelerator = SimpleNamespace(device=torch.device("cpu"))
+        self.decoder = FakeDenseDecoder()
+
+    def get_validation_preview_decoder(self):
+        return self.decoder
+
+    @staticmethod
+    def pre_latent_decode(latents):
+        return latents
+
+    @staticmethod
+    def _ensure_video_format(images):
+        return images
+
+
+class DenseAnchorRuntimeTests(unittest.TestCase):
+    @staticmethod
+    def _target(task):
+        if task is DenseTask.SEG:
+            return torch.ones(1, 2, 2, dtype=torch.long)
+        channels = DENSE_TASK_ADAPTERS[task].contract.channels
+        if task is DenseTask.NORMAL:
+            target = torch.zeros(1, channels, 2, 2)
+            target[:, 0] = 1.0
+            return target
+        return torch.ones(1, channels, 2, 2)
+
+    def test_each_task_backpropagates_to_x0_without_teacher_parameter_gradients(self):
+        for task in DenseTask:
+            with self.subTest(task=task):
+                manager = DifferentiableDenseManager()
+                regularizer = DenseAnchorRegularizer(
+                    teacher_manager=manager,
+                    tasks=(task,),
+                    task_weights={task.value: 1.0},
+                    weight=0.1,
+                    decode_mode="tae",
+                    keep_loaded=False,
+                )
+                prediction = torch.randn(1, 3, 2, 2, requires_grad=True)
+                prepared = {
+                    "noisy_latents": torch.zeros_like(prediction),
+                    "sapiens2_dense_targets": {task.value: self._target(task)},
+                    "sapiens2_dense_masks": {task.value: torch.ones(1, 1, 2, 2)},
+                    "sapiens2_dense_cache_hit_rate": 1.0,
+                }
+
+                loss, metrics = regularizer.compute_loss(
+                    task=task,
+                    foundation=FakeDenseFoundation(),
+                    model_output={"model_prediction": prediction},
+                    prepared_batch=prepared,
+                    optimizer_step=8,
+                )
+                teacher = manager.created[0]
+                before = teacher.model.weight.detach().clone()
+                loss.backward()
+
+                self.assertTrue(torch.isfinite(loss))
+                self.assertIsNotNone(prediction.grad)
+                self.assertTrue(torch.isfinite(prediction.grad).all())
+                self.assertGreater(float(prediction.grad.abs().sum()), 0.0)
+                self.assertTrue(all(parameter.grad is None for parameter in teacher.model.parameters()))
+                torch.testing.assert_close(before, teacher.model.weight)
+                self.assertIsNone(manager.teacher)
+                self.assertEqual(1.0, metrics[f"sapiens2_dense/task_{task.value}"])
+                self.assertIn(f"sapiens2_dense/{task.value}_loss", metrics)
+
+    def test_missing_target_and_nonfinite_loss_fail_loudly_and_unload(self):
+        manager = DifferentiableDenseManager()
+        regularizer = DenseAnchorRegularizer(teacher_manager=manager, tasks=(DenseTask.NORMAL,))
+        prediction = torch.randn(1, 3, 2, 2, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "cached target"):
+            regularizer.compute_loss(
+                task=DenseTask.NORMAL,
+                foundation=FakeDenseFoundation(),
+                model_output={"model_prediction": prediction},
+                prepared_batch={"noisy_latents": torch.zeros_like(prediction)},
+                optimizer_step=8,
+            )
+        self.assertIsNone(manager.teacher)
+
+        manager = DifferentiableDenseManager()
+        regularizer = DenseAnchorRegularizer(teacher_manager=manager, tasks=(DenseTask.NORMAL,))
+        with self.assertRaisesRegex(ValueError, "no valid pixels"):
+            regularizer.compute_loss(
+                task=DenseTask.NORMAL,
+                foundation=FakeDenseFoundation(),
+                model_output={"model_prediction": prediction},
+                prepared_batch={
+                    "noisy_latents": torch.zeros_like(prediction),
+                    "sapiens2_dense_targets": {"normal": torch.full((1, 3, 2, 2), float("nan"))},
+                },
+                optimizer_step=8,
+            )
+        self.assertIsNone(manager.teacher)
+
+
+class StubIdentityRegularizer:
+    enabled = True
+    every_n_steps = 10
+    start_step = 0
+    end_step = 0
+
+    def __init__(self):
+        self.calls = []
+        self.teacher = SimpleNamespace(offload_calls=0)
+        self.teacher.offload = lambda: setattr(self.teacher, "offload_calls", self.teacher.offload_calls + 1)
+
+    def compute_loss(self, *, global_step, event_due, **kwargs):
+        del kwargs
+        self.calls.append((global_step + 1, event_due))
+        return torch.tensor(0.1), {"identity": 1.0}
+
+
+class StubDenseRegularizer:
+    enabled = True
+    every_n_steps = 8
+    start_step = 0
+    end_step = 0
+    tasks = DENSE_TASK_ORDER
+
+    def __init__(self):
+        self.calls = []
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+    def compute_loss(self, *, task, optimizer_step, **kwargs):
+        del kwargs
+        self.calls.append((optimizer_step, task))
+        return torch.tensor(0.2), {"dense": 1.0}
+
+
+class Sapiens2AnchorCoordinatorTests(unittest.TestCase):
+    def test_shared_queue_dispatches_only_one_teacher_and_defers_collision(self):
+        identity = StubIdentityRegularizer()
+        dense = StubDenseRegularizer()
+        coordinator = Sapiens2AnchorCoordinator(identity_regularizer=identity, dense_regularizer=dense)
+        dispatched = {}
+        for step in range(1, 42):
+            loss, _ = coordinator.compute_loss(
+                foundation=object(),
+                model_output={},
+                prepared_batch={},
+                global_step=step - 1,
+                optimizer_step_boundary=True,
+            )
+            dispatched[step] = loss
+
+        self.assertEqual((40, True), identity.calls[-1])
+        self.assertEqual((41, DenseTask.MATTING), dense.calls[-1])
+        self.assertAlmostEqual(0.1, float(dispatched[40]), places=6)
+        self.assertAlmostEqual(0.2, float(dispatched[41]), places=6)
+        self.assertFalse(any(step == 40 for step, _ in dense.calls))
+        self.assertGreaterEqual(dense.close_calls, 1)
+        self.assertGreaterEqual(identity.teacher.offload_calls, 1)
+
+    def test_coordinator_state_round_trip_preserves_pending_dense_event(self):
+        original = Sapiens2AnchorCoordinator(
+            identity_regularizer=StubIdentityRegularizer(),
+            dense_regularizer=StubDenseRegularizer(),
+        )
+        for step in range(1, 41):
+            original.compute_loss(
+                foundation=object(),
+                model_output={},
+                prepared_batch={},
+                global_step=step - 1,
+                optimizer_step_boundary=True,
+            )
+        resumed_dense = StubDenseRegularizer()
+        resumed = Sapiens2AnchorCoordinator(
+            identity_regularizer=StubIdentityRegularizer(),
+            dense_regularizer=resumed_dense,
+        )
+        resumed.load_state_dict(original.state_dict())
+        resumed.compute_loss(
+            foundation=object(),
+            model_output={},
+            prepared_batch={},
+            global_step=40,
+            optimizer_step_boundary=True,
+        )
+        self.assertEqual([(41, DenseTask.MATTING)], resumed_dense.calls)
+
+
+class ConcreteImageFoundation(ImageModelFoundation):
+    def model_predict(self, prepared_batch, custom_timesteps=None):
+        del prepared_batch, custom_timesteps
+
+    def _encode_prompts(self, prompts):
+        del prompts
+
+    def convert_text_embed_for_pipeline(self, text_embedding):
+        return text_embedding
+
+    def convert_negative_text_embed_for_pipeline(self, text_embedding):
+        return text_embedding
+
+
+class DenseBatchAttachmentTests(unittest.TestCase):
+    def test_model_foundation_attaches_stacked_targets_by_privacy_safe_sample_id(self):
+        paths = ("private/a.png", "private/b.png")
+        backend = "train"
+        targets = {}
+        masks = {}
+        for index, path in enumerate(paths):
+            sample_id = dense_sample_id(backend, path)
+            targets[sample_id] = {DenseTask.NORMAL: torch.full((3, 2, 2), float(index + 1))}
+            masks[sample_id] = {DenseTask.NORMAL: torch.ones(1, 2, 2)}
+        foundation = object.__new__(ConcreteImageFoundation)
+        foundation._dense_target_set = DenseTargetSet(targets, masks, 0.75, 2, 2)
+
+        attached = foundation._attach_dense_targets({"filepaths": list(paths), "data_backend_id": backend})
+
+        self.assertEqual((2, 3, 2, 2), attached["sapiens2_dense_targets"]["normal"].shape)
+        self.assertEqual((2, 1, 2, 2), attached["sapiens2_dense_masks"]["normal"].shape)
+        self.assertEqual(0.75, attached["sapiens2_dense_cache_hit_rate"])
+
+    def test_generic_auxiliary_hook_dispatches_coordinator_and_saves_its_state(self):
+        coordinator = Sapiens2AnchorCoordinator(
+            identity_regularizer=StubIdentityRegularizer(),
+            dense_regularizer=StubDenseRegularizer(),
+        )
+        foundation = object.__new__(ConcreteImageFoundation)
+        foundation.sapiens2_anchor_coordinator = coordinator
+        foundation.identity_anchor_regularizer = None
+        foundation.accelerator = SimpleNamespace(sync_gradients=True)
+        foundation._twinflow_active = lambda: False
+        foundation._apply_layersync_regularizer = lambda loss, logs, buffer: (loss, logs)
+
+        with patch("simpletuner.helpers.models.common.StateTracker.get_global_step", return_value=7):
+            loss, logs = foundation.auxiliary_loss(
+                model_output={},
+                prepared_batch={},
+                loss=torch.tensor(1.0),
+                apply_layersync=False,
+            )
+
+        self.assertAlmostEqual(1.2, float(loss), places=6)
+        self.assertEqual(1.0, logs["dense"])
+        state = foundation.auxiliary_state_dict()
+        self.assertEqual({"sapiens2"}, set(state))
+
+        resumed = Sapiens2AnchorCoordinator(
+            identity_regularizer=StubIdentityRegularizer(),
+            dense_regularizer=StubDenseRegularizer(),
+        )
+        foundation.sapiens2_anchor_coordinator = resumed
+        foundation.load_auxiliary_state_dict(state)
+        self.assertEqual(coordinator.state_dict(), resumed.state_dict())
 
 
 if __name__ == "__main__":

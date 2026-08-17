@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -582,6 +583,7 @@ class IdentityAnchorRegularizer:
         self.teacher = teacher
         self.enabled = bool(enabled and weight > 0)
         self.weight = float(weight)
+        self.every_n_steps = int(every_n_steps)
         self.start_step = int(start_step)
         self.end_step = int(end_step)
         self.ramp_start_step = int(ramp_start_step)
@@ -693,15 +695,19 @@ class IdentityAnchorRegularizer:
         prepared_batch: Mapping,
         global_step: int,
         optimizer_step_boundary: bool,
+        event_due: bool | None = None,
     ) -> tuple[torch.Tensor | None, dict[str, float]]:
         optimizer_step = int(global_step) + 1
         within_window = optimizer_step >= self.start_step and (
             self.end_step == 0 or optimizer_step <= self.end_step
         )
-        due = self.schedule.due(
-            optimizer_step,
-            optimizer_step_completed=bool(optimizer_step_boundary and within_window),
-        )
+        if event_due is None:
+            due = self.schedule.due(
+                optimizer_step,
+                optimizer_step_completed=bool(optimizer_step_boundary and within_window),
+            )
+        else:
+            due = (True,) if bool(event_due and optimizer_step_boundary and within_window) else ()
         if not due:
             return None, {
                 "sapiens2_identity/running": 0.0,
@@ -728,7 +734,11 @@ class IdentityAnchorRegularizer:
         self.teacher.to(images.device)
         teacher_started = self.clock()
         try:
-            predicted_features = _pool_identity_features(self.teacher.features(images))
+            saved_tensor_context = (
+                torch.autograd.graph.save_on_cpu(pin_memory=True) if images.device.type == "cuda" else nullcontext()
+            )
+            with saved_tensor_context:
+                predicted_features = _pool_identity_features(self.teacher.features(images))
             teacher_seconds = max(0.0, self.clock() - teacher_started)
             raw_loss, backend_count = self._identity_raw_loss(predicted_features, targets, prepared_batch)
         except BaseException:

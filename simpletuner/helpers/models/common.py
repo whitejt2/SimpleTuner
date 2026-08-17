@@ -562,6 +562,8 @@ class ModelFoundation(ABC):
         self._twinflow_requires_ema = False
         self.layersync_regularizer: Optional[LayerSyncRegularizer] = None
         self.identity_anchor_regularizer: Optional[IdentityAnchorRegularizer] = None
+        self.dense_anchor_regularizer = None
+        self.sapiens2_anchor_coordinator = None
         self._validate_twinflow_config()
 
     def pack_text_embeddings_for_cache(self, embeddings):
@@ -3024,6 +3026,9 @@ class ModelFoundation(ABC):
         close_identity = getattr(self, "_close_identity_anchor_regularizer", None)
         if callable(close_identity):
             close_identity()
+        close_dense = getattr(self, "_close_dense_anchor_regularizer", None)
+        if callable(close_dense):
+            close_dense()
 
         # Unload VAE
         self.unload_vae()
@@ -5616,6 +5621,7 @@ class ModelFoundation(ABC):
 
         batch = self.prepare_batch_conditions(batch=batch, state=state)
         batch = self._attach_identity_reference_targets(batch)
+        batch = self._attach_dense_targets(batch)
 
         return batch
 
@@ -5627,6 +5633,53 @@ class ModelFoundation(ABC):
         batch["sapiens2_identity_cache_hit_rate"] = float(
             getattr(self, "_identity_reference_cache_hit_rate", 1.0)
         )
+        return batch
+
+    def _attach_dense_targets(self, batch: dict) -> dict:
+        target_set = getattr(self, "_dense_target_set", None)
+        if target_set is None:
+            return batch
+        filepaths = batch.get("filepaths")
+        if not isinstance(filepaths, (list, tuple)) or not filepaths:
+            raise RuntimeError("Sapiens2 dense anchoring requires batch filepaths for target lookup")
+        backend_ids = batch.get("data_backend_id")
+        if isinstance(backend_ids, (list, tuple)):
+            if len(backend_ids) != len(filepaths):
+                raise RuntimeError("Sapiens2 dense backend IDs must match the batch size")
+            resolved_backends = [str(backend_id) for backend_id in backend_ids]
+        else:
+            resolved_backends = [str(backend_ids)] * len(filepaths)
+
+        from simpletuner.helpers.training.dense_anchors import dense_sample_id
+
+        selected_targets = []
+        selected_masks = []
+        for filepath, backend_id in zip(filepaths, resolved_backends):
+            hashed_id = dense_sample_id(backend_id, str(filepath))
+            sample_targets = target_set.targets_by_sample.get(hashed_id)
+            sample_masks = target_set.masks_by_sample.get(hashed_id)
+            if sample_targets is None:
+                sample_targets = target_set.targets_by_sample.get(str(filepath))
+                sample_masks = target_set.masks_by_sample.get(str(filepath))
+            if sample_targets is None or sample_masks is None:
+                raise RuntimeError("missing precomputed Sapiens2 dense targets for one or more batch samples")
+            selected_targets.append(sample_targets)
+            selected_masks.append(sample_masks)
+
+        task_keys = tuple(selected_targets[0])
+        if any(tuple(sample) != task_keys for sample in selected_targets[1:]):
+            raise RuntimeError("Sapiens2 dense target tasks differ across batch samples")
+        if any(tuple(sample) != task_keys for sample in selected_masks):
+            raise RuntimeError("Sapiens2 dense target masks differ across batch samples")
+        batch["sapiens2_dense_targets"] = {
+            getattr(task, "value", str(task)): torch.stack([sample[task] for sample in selected_targets], dim=0)
+            for task in task_keys
+        }
+        batch["sapiens2_dense_masks"] = {
+            getattr(task, "value", str(task)): torch.stack([sample[task] for sample in selected_masks], dim=0)
+            for task in task_keys
+        }
+        batch["sapiens2_dense_cache_hit_rate"] = float(target_set.cache_hit_rate)
         return batch
 
     @torch.no_grad()
@@ -6026,16 +6079,32 @@ class ModelFoundation(ABC):
 
     def auxiliary_state_dict(self) -> dict:
         state = {}
-        identity = getattr(self, "identity_anchor_regularizer", None)
-        if identity is not None and hasattr(identity, "state_dict"):
-            state["identity"] = identity.state_dict()
+        coordinator = getattr(self, "sapiens2_anchor_coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "state_dict"):
+            state["sapiens2"] = coordinator.state_dict()
+        else:
+            identity = getattr(self, "identity_anchor_regularizer", None)
+            if identity is not None and hasattr(identity, "state_dict"):
+                state["identity"] = identity.state_dict()
         return state
 
     def load_auxiliary_state_dict(self, state: Mapping) -> None:
         if not isinstance(state, Mapping):
             raise TypeError("auxiliary checkpoint state must be a mapping")
+        coordinator = getattr(self, "sapiens2_anchor_coordinator", None)
+        coordinator_state = state.get("sapiens2")
+        if coordinator_state is not None:
+            if coordinator is None:
+                raise RuntimeError(
+                    "checkpoint contains Sapiens2 scheduler state but Sapiens2 anchoring is not initialized"
+                )
+            coordinator.load_state_dict(coordinator_state)
+            return
         identity_state = state.get("identity")
         if identity_state is None:
+            return
+        if coordinator is not None:
+            coordinator.load_legacy_identity_state(identity_state)
             return
         identity = getattr(self, "identity_anchor_regularizer", None)
         if identity is None:
@@ -6073,9 +6142,9 @@ class ModelFoundation(ABC):
                     logger.exception("TwinFlow auxiliary loss failed; stopping because TwinFlow is explicitly enabled.")
                     raise
 
-            identity = getattr(self, "identity_anchor_regularizer", None)
-            if identity is not None and identity.enabled:
-                identity_loss, identity_logs = identity.compute_loss(
+            coordinator = getattr(self, "sapiens2_anchor_coordinator", None)
+            if coordinator is not None and coordinator.enabled:
+                sapiens2_loss, sapiens2_logs = coordinator.compute_loss(
                     foundation=self,
                     model_output=model_output,
                     prepared_batch=prepared_batch,
@@ -6084,10 +6153,29 @@ class ModelFoundation(ABC):
                         getattr(getattr(self, "accelerator", None), "sync_gradients", True)
                     ),
                 )
-                if identity_loss is not None:
-                    loss = loss + identity_loss
-                if identity_logs:
-                    aux_logs = (aux_logs or {}) | identity_logs
+                if sapiens2_loss is not None:
+                    loss = loss + sapiens2_loss
+                if sapiens2_logs:
+                    if aux_logs is None:
+                        aux_logs = sapiens2_logs
+                    else:
+                        aux_logs.update(sapiens2_logs)
+            else:
+                identity = getattr(self, "identity_anchor_regularizer", None)
+                if identity is not None and identity.enabled:
+                    identity_loss, identity_logs = identity.compute_loss(
+                        foundation=self,
+                        model_output=model_output,
+                        prepared_batch=prepared_batch,
+                        global_step=StateTracker.get_global_step(),
+                        optimizer_step_boundary=bool(
+                            getattr(getattr(self, "accelerator", None), "sync_gradients", True)
+                        ),
+                    )
+                    if identity_loss is not None:
+                        loss = loss + identity_loss
+                    if identity_logs:
+                        aux_logs = (aux_logs or {}) | identity_logs
 
             if apply_layersync:
                 loss, aux_logs = self._apply_layersync_regularizer(loss, aux_logs, hidden_states_buffer)
@@ -6318,6 +6406,8 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self._identity_teacher_manager = None
         self._identity_reference_targets = None
         self._identity_reference_cache_hit_rate = 1.0
+        self._dense_teacher_manager = None
+        self._dense_target_set = None
 
     def post_model_load_setup(self):
         super().post_model_load_setup()
@@ -6342,6 +6432,18 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self._identity_reference_targets = None
         self._identity_reference_cache_hit_rate = 1.0
         self.identity_anchor_regularizer = None
+
+    def _close_dense_anchor_regularizer(self) -> None:
+        regularizer = getattr(self, "dense_anchor_regularizer", None)
+        if regularizer is not None:
+            regularizer.close()
+        manager = getattr(self, "_dense_teacher_manager", None)
+        if manager is not None:
+            manager.unload()
+        self._dense_teacher_manager = None
+        self._dense_target_set = None
+        self.dense_anchor_regularizer = None
+        self.sapiens2_anchor_coordinator = None
 
     def _init_identity_anchor_regularizer(self) -> None:
         from simpletuner.helpers.training.sapiens2 import Sapiens2TeacherManager
