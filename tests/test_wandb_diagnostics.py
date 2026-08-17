@@ -1,4 +1,5 @@
 import os
+import inspect
 import tempfile
 import unittest
 from pathlib import Path
@@ -411,6 +412,82 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertIs(trainer.accelerator._simpletuner_wandb_diagnostics_sink, first)
         self.assertEqual(first.failure_policy, "raise")
+
+    def test_sink_builds_checkpoint_uploader_from_the_active_run(self):
+        fake_wandb = FakeWandb()
+        run = SimpleNamespace(id="run-id", log_artifact=MagicMock())
+        sink = WandbDiagnosticsSink(
+            FakeAccelerator([FakeTracker("wandb", run=run)]),
+            enabled=True,
+            wandb_module=fake_wandb,
+        )
+
+        uploader = sink.create_checkpoint_uploader("my training run")
+
+        self.assertIs(uploader.run, run)
+        self.assertEqual(uploader.artifact_prefix, "my-training-run")
+
+    def test_trainer_initializes_and_reuses_bounded_checkpoint_artifact_manager(self):
+        trainer = object.__new__(Trainer)
+        trainer.accelerator = SimpleNamespace(is_main_process=True)
+        trainer.config = SimpleNamespace(
+            wandb_artifact_upload_checkpoints=True,
+            wandb_artifact_queue_size=3,
+            wandb_artifact_retries=4,
+            wandb_artifact_retry_delay_seconds=0.5,
+            output_dir="/tmp/output",
+            tracker_run_name="diagnostic-run",
+        )
+        trainer.wandb_artifact_manager = None
+        sink = MagicMock()
+        sink.create_checkpoint_uploader.return_value = "uploader"
+        trainer._ensure_wandb_diagnostics_sink = MagicMock(return_value=sink)
+        manager = MagicMock()
+
+        with patch("simpletuner.helpers.training.trainer.ArtifactUploadManager", return_value=manager) as factory:
+            first = trainer._ensure_wandb_artifact_manager()
+            second = trainer._ensure_wandb_artifact_manager()
+
+        self.assertIs(first, manager)
+        self.assertIs(second, manager)
+        sink.create_checkpoint_uploader.assert_called_once_with("diagnostic-run")
+        factory.assert_called_once_with(
+            "uploader",
+            is_main_process=True,
+            queue_size=3,
+            retries=4,
+            retry_delay_seconds=0.5,
+            journal_path=Path("/tmp/output/.wandb-checkpoint-artifacts.json"),
+        )
+
+    def test_trainer_submits_only_completed_standard_checkpoints_after_assets(self):
+        source = inspect.getsource(Trainer.train)
+        step_population = source.index("self._populate_checkpoint_assets(step_checkpoint_path)")
+        step_submission = source.index("self._submit_wandb_checkpoint_artifact(step_checkpoint_path)")
+        epoch_population = source.index("self._populate_checkpoint_assets(epoch_checkpoint_dir)")
+        epoch_submission = source.index("self._submit_wandb_checkpoint_artifact(epoch_checkpoint_dir)")
+
+        self.assertLess(step_population, step_submission)
+        self.assertLess(epoch_population, epoch_submission)
+
+    def test_trainer_checkpoint_artifact_submit_and_shutdown_are_policy_safe(self):
+        trainer = object.__new__(Trainer)
+        manager = MagicMock()
+        manager.submit.return_value = "job-id"
+        trainer.wandb_artifact_manager = manager
+        trainer.state = {"global_step": 22}
+        trainer.should_abort = False
+
+        self.assertEqual(trainer._submit_wandb_checkpoint_artifact("/tmp/checkpoint-22"), "job-id")
+        manager.submit.assert_called_once_with("/tmp/checkpoint-22", step=22)
+        trainer._close_wandb_checkpoint_artifacts()
+        manager.close.assert_called_once_with(drain=True, raise_errors=False)
+
+        interrupted = object.__new__(Trainer)
+        interrupted.wandb_artifact_manager = MagicMock()
+        interrupted.should_abort = True
+        interrupted._close_wandb_checkpoint_artifacts()
+        interrupted.wandb_artifact_manager.close.assert_called_once_with(drain=False, raise_errors=False)
 
 
 if __name__ == "__main__":

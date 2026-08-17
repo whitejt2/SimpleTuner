@@ -102,6 +102,7 @@ from simpletuner.helpers.training.script_runner import run_hook_script
 from simpletuner.helpers.training.sdnq_compile import configure_sdnq_compile_mode
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.validation import Validation, prepare_validation_prompt_list
+from simpletuner.helpers.training.wandb_artifacts import ArtifactUploadError, ArtifactUploadManager
 from simpletuner.helpers.training.wandb_diagnostics import (
     WandbDiagnosticsSink,
     log_non_wandb_trackers,
@@ -272,6 +273,7 @@ class Trainer:
     sidecar_scheduler_disabled = False
     publishing_manager = None
     wandb_diagnostics_sink = None
+    wandb_artifact_manager = None
     _cleanup_invoked = False
 
     def __init__(
@@ -296,6 +298,7 @@ class Trainer:
         self.custom_tracker = None
         self.publishing_manager = None
         self.wandb_diagnostics_sink = None
+        self.wandb_artifact_manager = None
         self.should_abort = False
         self._external_abort_checker = None
         self._manual_validation_consumer: Optional[Callable[[], bool]] = None
@@ -599,6 +602,73 @@ class Trainer:
         log_non_wandb_trackers(self.accelerator, snapshot)
         self._ensure_wandb_diagnostics_sink().emit(snapshot, media=wandb_media)
         return snapshot
+
+    def _ensure_wandb_artifact_manager(self) -> Optional[ArtifactUploadManager]:
+        existing = getattr(self, "wandb_artifact_manager", None)
+        if existing is not None:
+            return existing
+        if not bool(getattr(self.config, "wandb_artifact_upload_checkpoints", False)):
+            return None
+        if not bool(getattr(self.accelerator, "is_main_process", True)):
+            return None
+        sink = self._ensure_wandb_diagnostics_sink()
+        artifact_prefix = str(
+            getattr(self.config, "tracker_run_name", None) or getattr(self, "job_id", None) or "simpletuner"
+        )
+        uploader = sink.create_checkpoint_uploader(artifact_prefix)
+        output_dir = Path(getattr(self.config, "output_dir", "."))
+        manager = ArtifactUploadManager(
+            uploader,
+            is_main_process=True,
+            queue_size=int(getattr(self.config, "wandb_artifact_queue_size", 2) or 2),
+            retries=int(getattr(self.config, "wandb_artifact_retries", 2) or 0),
+            retry_delay_seconds=float(
+                getattr(self.config, "wandb_artifact_retry_delay_seconds", 1.0) or 0.0
+            ),
+            journal_path=output_dir / ".wandb-checkpoint-artifacts.json",
+        )
+        self.wandb_artifact_manager = manager
+        return manager
+
+    def _submit_wandb_checkpoint_artifact(self, checkpoint_path: str) -> Optional[str]:
+        manager = self._ensure_wandb_artifact_manager()
+        if manager is None or not checkpoint_path:
+            return None
+        try:
+            job_id = manager.submit(checkpoint_path, step=self.state.get("global_step"))
+        except Exception as error:
+            logger.error("Unable to queue completed W&B checkpoint artifact: %s", type(error).__name__)
+            return None
+        if job_id is None and manager.last_error:
+            logger.error("Unable to queue W&B checkpoint artifact: %s", manager.last_error)
+        return job_id
+
+    def _poll_wandb_checkpoint_artifacts(self) -> None:
+        manager = getattr(self, "wandb_artifact_manager", None)
+        if manager is None:
+            return
+        try:
+            manager.poll()
+        except ArtifactUploadError as error:
+            failure_policy = getattr(self._ensure_wandb_diagnostics_sink(), "failure_policy", "warn")
+            if failure_policy == "raise":
+                raise
+            logger.error("W&B checkpoint artifact worker reported failure: %s", error)
+
+    def _drain_wandb_checkpoint_artifacts(self) -> None:
+        manager = getattr(self, "wandb_artifact_manager", None)
+        if manager is None:
+            return
+        try:
+            manager.drain(raise_errors=False)
+        except Exception as error:
+            logger.error("Unable to drain W&B checkpoint artifact queue: %s", type(error).__name__)
+
+    def _close_wandb_checkpoint_artifacts(self) -> None:
+        manager = getattr(self, "wandb_artifact_manager", None)
+        if manager is None:
+            return
+        manager.close(drain=not bool(getattr(self, "should_abort", False)), raise_errors=False)
 
     def _load_custom_tracker(self, module_name: str, run_name: str, logging_dir: Optional[str]) -> GeneralTracker:
         """
@@ -5369,6 +5439,7 @@ class Trainer:
                     self._emit_event(event)
             self.wandb_diagnostics_sink = None
             self._ensure_wandb_diagnostics_sink()
+            self._ensure_wandb_artifact_manager()
             event = notification_event(
                 message="Training configuration initialized",
                 title="Training Config",
@@ -5709,6 +5780,7 @@ class Trainer:
         if self.accelerator.is_main_process and checkpoint_limit is not None and checkpoint_limit > 0:
             if len(self.checkpoint_state_filter(self.config.output_dir)) > checkpoint_limit:
                 self._drain_hub_upload_futures(wait=True)
+                self._drain_wandb_checkpoint_artifacts()
             self.checkpoint_state_cleanup(
                 self.config.output_dir,
                 checkpoint_limit,
@@ -6048,6 +6120,11 @@ class Trainer:
                 self.bf.stop_fetching()
         except Exception as exc:
             logger.debug("Failed to stop batch fetcher during cleanup: %s", exc, exc_info=True)
+
+        try:
+            self._close_wandb_checkpoint_artifacts()
+        except Exception as exc:
+            logger.debug("Failed to stop W&B checkpoint artifact worker during cleanup: %s", type(exc).__name__)
 
         try:
             if getattr(self, "model", None) is not None and hasattr(self.model, "unload"):
@@ -7514,6 +7591,7 @@ class Trainer:
                         metrics=wandb_logs,
                         wandb_media=wandb_media,
                     )
+                    self._poll_wandb_checkpoint_artifacts()
 
                     # Reset some values for the next go.
                     self.train_loss = 0.0
@@ -7562,6 +7640,7 @@ class Trainer:
                     )
                 if step_checkpoint_path:
                     self._populate_checkpoint_assets(step_checkpoint_path)
+                    self._submit_wandb_checkpoint_artifact(step_checkpoint_path)
                 self.accelerator.wait_for_everyone()
                 if step_checkpoint_path and upload_to_hub:
                     self._schedule_checkpoint_hub_upload(step_checkpoint_path)
@@ -7599,6 +7678,7 @@ class Trainer:
                 self._run_intermediary_validation(step, epoch_end=True)
             if epoch_checkpoint_dir:
                 self._populate_checkpoint_assets(epoch_checkpoint_dir)
+                self._submit_wandb_checkpoint_artifact(epoch_checkpoint_dir)
             self.accelerator.wait_for_everyone()
             if epoch_checkpoint_dir and epoch_upload_to_hub:
                 self._schedule_checkpoint_hub_upload(epoch_checkpoint_dir)
@@ -7815,6 +7895,7 @@ class Trainer:
                     job_id=self.job_id,
                 )
                 self._emit_event(event)
+        self._close_wandb_checkpoint_artifacts()
         self.accelerator.end_training()
         # Emit training_complete event after all model saving and validation is complete
         event = lifecycle_stage_event(

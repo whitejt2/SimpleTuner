@@ -272,6 +272,18 @@ class WandbDiagnosticsSink:
         self.status = "active"
         return True
 
+    def create_checkpoint_uploader(self, artifact_prefix: str):
+        """Build a checkpoint uploader bound to this sink's active W&B run."""
+
+        if not self._can_emit():
+            raise RuntimeError("an active rank-zero W&B run is required for checkpoint artifacts")
+        run = _wandb_run(self.tracker)
+        if run is None:
+            raise RuntimeError("the active W&B tracker does not expose its run")
+        from simpletuner.helpers.training.wandb_artifacts import WandbCheckpointUploader
+
+        return WandbCheckpointUploader(self._wandb_module(), run, artifact_prefix=artifact_prefix)
+
 
 def log_non_wandb_trackers(accelerator: Any, snapshot: DiagnosticsSnapshot) -> None:
     """Log a snapshot to every initialized tracker except W&B."""
