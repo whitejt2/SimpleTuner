@@ -115,6 +115,33 @@ class Krea2VendoredModelTests(unittest.TestCase):
 
         self.assertEqual(results, [])
 
+    def test_krea2_config_validator_accepts_exact_sapiens2_identity_asset(self):
+        from simpletuner.helpers.training.sapiens2 import SAPIENS2_PRETRAIN_1B_REVISION
+
+        results = Krea2._validate_krea2_specific(
+            {
+                "sapiens2_identity_anchor_enabled": True,
+                "sapiens2_identity_repo": "facebook/sapiens2-pretrain-1b",
+                "sapiens2_identity_revision": SAPIENS2_PRETRAIN_1B_REVISION,
+                "sapiens2_identity_every_n_steps": 10,
+            }
+        )
+
+        self.assertEqual([], results)
+
+    def test_krea2_config_validator_rejects_sapiens2_size_substitution(self):
+        results = Krea2._validate_krea2_specific(
+            {
+                "sapiens2_identity_anchor_enabled": True,
+                "sapiens2_identity_repo": "facebook/sapiens2-pretrain-0.3b",
+                "sapiens2_identity_revision": "a" * 40,
+            }
+        )
+
+        self.assertEqual(1, len(results))
+        self.assertEqual("sapiens2_identity_repo", results[0].field)
+        self.assertIn("pretrain-1b", results[0].message)
+
     def test_model_components_are_local_simpletuner_classes(self):
         self.assertEqual(Krea2Pipeline.__module__, "simpletuner.helpers.models.krea2.pipeline")
         self.assertEqual(Krea2Transformer2DModel.__module__, "simpletuner.helpers.models.krea2.transformer")

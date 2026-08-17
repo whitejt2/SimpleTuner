@@ -90,6 +90,18 @@ class ExperimentalProjectsRoutesTests(APITestCase, unittest.TestCase):
         self.assertEqual(payload["fields"][0]["name"], "crepa_enabled")
         self.assertNotIn("value", payload["fields"][0])
 
+    def test_sapiens2_identity_exposes_its_canonical_ui_controls(self):
+        response = self.client.get("/api/fields/projects/sapiens2-identity")
+
+        self.assertEqual(200, response.status_code)
+        payload = response.json()
+        self.assertEqual(
+            "/web/trainer?field=sapiens2_identity_anchor_enabled#training",
+            payload["configure_url"],
+        )
+        self.assertEqual("sapiens2_identity_anchor_enabled", payload["fields"][0]["name"])
+        self.assertIn("sapiens2_identity_reference_dir", {field["name"] for field in payload["fields"]})
+
 
 if __name__ == "__main__":
     unittest.main()

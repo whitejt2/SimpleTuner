@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import dataclass
-from typing import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 from simpletuner.helpers.training.auxiliary_cache import (
     AuxiliaryCacheKey,
@@ -19,10 +24,275 @@ from simpletuner.helpers.training.auxiliary_schedule import (
     AuxiliarySchedule,
     PeriodicAuxiliary,
 )
-from simpletuner.helpers.training.sapiens2 import Sapiens2PretrainTeacher
+from simpletuner.helpers.training.sapiens2 import (
+    SAPIENS2_PRETRAIN_1B_REPO,
+    SAPIENS2_PRETRAIN_1B_REVISION,
+    Sapiens2AssetSpec,
+    Sapiens2PretrainTeacher,
+    Sapiens2TeacherManager,
+)
 
 
 IDENTITY_CACHE_SCHEMA_VERSION = 1
+IDENTITY_SHARED_BACKEND = "__shared__"
+IDENTITY_IMAGE_EXTENSIONS = frozenset({".bmp", ".jpeg", ".jpg", ".png", ".webp"})
+
+
+def _config_value(config: Any, name: str, default=None):
+    if isinstance(config, Mapping):
+        return config.get(name, config.get(f"--{name}", default))
+    return getattr(config, name, default)
+
+
+def _config_bool(config: Any, name: str, default: bool = False) -> bool:
+    value = _config_value(config, name, default)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"{name} must be a boolean value")
+    return bool(value)
+
+
+def _parse_path_map(value: Any, *, field_name: str) -> dict[str, str]:
+    if value in (None, ""):
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{field_name} must be a JSON object mapping backend IDs to paths") from exc
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field_name} must be a JSON object mapping backend IDs to paths")
+    result = {}
+    for backend_id, path in value.items():
+        backend_id = str(backend_id).strip()
+        path = str(path).strip() if path is not None else ""
+        if not backend_id or not path:
+            raise ValueError(f"{field_name} cannot contain empty backend IDs or paths")
+        result[backend_id] = path
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityAnchorConfig:
+    """Validated public configuration for the Sapiens2 pretrain 1B identity anchor."""
+
+    enabled: bool = False
+    repo_id: str = SAPIENS2_PRETRAIN_1B_REPO
+    revision: str = SAPIENS2_PRETRAIN_1B_REVISION
+    reference_dir: str | None = None
+    cache_dir: str | None = None
+    reference_map: Mapping[str, str] | None = None
+    cache_map: Mapping[str, str] | None = None
+    weight: float = 0.05
+    start_step: int = 0
+    end_step: int = 0
+    every_n_steps: int = 10
+    ramp_start_step: int = 0
+    ramp_steps: int = 0
+    similarity_mode: str = "nearest"
+    decode_mode: str = "tae"
+    keep_loaded: bool = False
+    max_reference_images: int = 64
+    local_files_only: bool = False
+
+    @classmethod
+    def from_config(cls, config: Any) -> "IdentityAnchorConfig":
+        enabled = _config_bool(config, "sapiens2_identity_anchor_enabled", False)
+        repo_id = str(_config_value(config, "sapiens2_identity_repo", SAPIENS2_PRETRAIN_1B_REPO)).strip()
+        revision = str(
+            _config_value(config, "sapiens2_identity_revision", SAPIENS2_PRETRAIN_1B_REVISION)
+        ).strip()
+        Sapiens2AssetSpec(repo_id=repo_id, revision=revision)
+        reference_dir = _config_value(config, "sapiens2_identity_reference_dir", None) or None
+        cache_dir = _config_value(config, "sapiens2_identity_cache_dir", None) or None
+        reference_map = _parse_path_map(
+            _config_value(config, "sapiens2_identity_reference_map", None),
+            field_name="sapiens2_identity_reference_map",
+        )
+        cache_map = _parse_path_map(
+            _config_value(config, "sapiens2_identity_cache_map", None),
+            field_name="sapiens2_identity_cache_map",
+        )
+        weight = float(_config_value(config, "sapiens2_identity_weight", 0.05))
+        start_step = int(_config_value(config, "sapiens2_identity_start_step", 0))
+        end_step = int(_config_value(config, "sapiens2_identity_end_step", 0))
+        every_n_steps = int(_config_value(config, "sapiens2_identity_every_n_steps", 10))
+        ramp_start_step = int(_config_value(config, "sapiens2_identity_ramp_start_step", 0))
+        ramp_steps = int(_config_value(config, "sapiens2_identity_ramp_steps", 0))
+        max_reference_images = int(_config_value(config, "sapiens2_identity_max_reference_images", 64))
+        similarity_mode = str(
+            _config_value(config, "sapiens2_identity_similarity_mode", "nearest")
+        ).strip().lower()
+        decode_mode = str(_config_value(config, "sapiens2_identity_decode_mode", "tae")).strip().lower()
+        if weight < 0:
+            raise ValueError("Sapiens2 identity weight must be non-negative")
+        if start_step < 0 or end_step < 0 or ramp_start_step < 0 or ramp_steps < 0:
+            raise ValueError("Sapiens2 identity step and ramp values must be non-negative")
+        if end_step and end_step < start_step:
+            raise ValueError("Sapiens2 identity end step must be zero or greater than the start step")
+        if every_n_steps <= 0:
+            raise ValueError("Sapiens2 identity cadence must be positive")
+        if max_reference_images <= 0:
+            raise ValueError("Sapiens2 identity max reference images must be positive")
+        if similarity_mode not in {"nearest", "centroid"}:
+            raise ValueError("Sapiens2 identity similarity mode must be 'nearest' or 'centroid'")
+        if decode_mode not in {"tae", "vae"}:
+            raise ValueError("Sapiens2 identity decode mode must be 'tae' or 'vae'")
+        if cache_map and not reference_map:
+            raise ValueError("sapiens2_identity_cache_map requires sapiens2_identity_reference_map")
+        unknown_cache_ids = set(cache_map) - set(reference_map)
+        if unknown_cache_ids:
+            raise ValueError("sapiens2_identity_cache_map contains backend IDs without reference directories")
+        if enabled and reference_dir is None and not reference_map:
+            raise ValueError("enabled Sapiens2 identity anchoring requires reference images")
+        return cls(
+            enabled=enabled,
+            repo_id=repo_id,
+            revision=revision,
+            reference_dir=str(reference_dir) if reference_dir is not None else None,
+            cache_dir=str(cache_dir) if cache_dir is not None else None,
+            reference_map=reference_map,
+            cache_map=cache_map,
+            weight=weight,
+            start_step=start_step,
+            end_step=end_step,
+            every_n_steps=every_n_steps,
+            ramp_start_step=ramp_start_step,
+            ramp_steps=ramp_steps,
+            similarity_mode=similarity_mode,
+            decode_mode=decode_mode,
+            keep_loaded=_config_bool(config, "sapiens2_identity_keep_loaded", False),
+            max_reference_images=max_reference_images,
+            local_files_only=_config_bool(config, "local_files_only", False),
+        )
+
+    def resolved_cache_dir(self) -> Path:
+        if self.cache_dir:
+            return Path(self.cache_dir).expanduser()
+        return Path("~/.cache/simpletuner/sapiens2_identity").expanduser()
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityReferenceTargets:
+    targets_by_backend: Mapping[str, torch.Tensor]
+    cache_hit_rate: float
+    reference_count: int
+
+
+def _reference_image_paths(reference_dir: str, *, limit: int) -> tuple[Path, ...]:
+    root = Path(reference_dir).expanduser()
+    if not root.is_dir():
+        raise FileNotFoundError("A configured Sapiens2 identity reference directory does not exist")
+    paths = tuple(
+        path
+        for path in sorted(root.iterdir(), key=lambda candidate: candidate.name)
+        if path.is_file() and path.suffix.lower() in IDENTITY_IMAGE_EXTENSIONS
+    )[:limit]
+    if not paths:
+        raise FileNotFoundError("A configured Sapiens2 identity reference directory contains no supported images")
+    return paths
+
+
+def _fingerprint_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _load_reference_image(path: Path) -> torch.Tensor:
+    with Image.open(path) as image:
+        pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    return torch.from_numpy(pixels).permute(2, 0, 1).contiguous().unsqueeze(0)
+
+
+class IdentityReferencePreflight:
+    """Build and verify bounded reference embeddings before the optimizer loop starts."""
+
+    def __init__(
+        self,
+        *,
+        config: IdentityAnchorConfig,
+        teacher_manager: Sapiens2TeacherManager,
+        accelerator=None,
+        image_loader: Callable[[Path], torch.Tensor] = _load_reference_image,
+        fingerprint: Callable[[Path], str] = _fingerprint_file,
+        heartbeat_callback: Callable[[dict], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.teacher_manager = teacher_manager
+        self.accelerator = accelerator
+        self.image_loader = image_loader
+        self.fingerprint = fingerprint
+        self.heartbeat_callback = heartbeat_callback
+
+    def _reference_roots(self) -> dict[str, str]:
+        roots = dict(self.config.reference_map or {})
+        if self.config.reference_dir:
+            roots[IDENTITY_SHARED_BACKEND] = self.config.reference_dir
+        return roots
+
+    def _cache_root(self, backend_id: str) -> Path:
+        configured = (self.config.cache_map or {}).get(backend_id)
+        if configured:
+            return Path(configured).expanduser()
+        safe_backend = hashlib.sha256(backend_id.encode("utf-8")).hexdigest()[:16]
+        return self.config.resolved_cache_dir() / safe_backend
+
+    def prepare(self) -> IdentityReferenceTargets:
+        if not self.config.enabled:
+            return IdentityReferenceTargets({}, 1.0, 0)
+        roots = self._reference_roots()
+        if not roots:
+            raise ValueError("enabled Sapiens2 identity anchoring requires reference images")
+        paths_by_backend = {
+            backend_id: _reference_image_paths(reference_dir, limit=self.config.max_reference_images)
+            for backend_id, reference_dir in roots.items()
+        }
+        device = getattr(self.accelerator, "device", torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        teacher = self.teacher_manager.load(
+            spec=Sapiens2AssetSpec(self.config.repo_id, self.config.revision),
+            device=device,
+            local_files_only=self.config.local_files_only,
+        )
+        targets_by_backend = {}
+        total_requests = 0
+        total_hits = 0
+        try:
+            for backend_id in sorted(roots):
+                paths = paths_by_backend[backend_id]
+                requests = tuple(
+                    IdentityTargetRequest(
+                        source_fingerprint=self.fingerprint(path),
+                        transform={"role": "identity_reference", "selection": "bounded_sorted_v1"},
+                        image=self.image_loader(path),
+                    )
+                    for path in paths
+                )
+                anchor = IdentityAnchor(
+                    cache=AtomicTensorCache(self._cache_root(backend_id)),
+                    teacher=teacher,
+                    accelerator=self.accelerator,
+                    heartbeat_callback=self.heartbeat_callback,
+                )
+                keys = tuple(anchor.cache_key(request) for request in requests)
+                hits = sum(anchor.cache.read(key) is not None for key in keys)
+                prepared = anchor.prepare_targets(requests)
+                targets_by_backend[backend_id] = torch.cat(
+                    [prepared[key.digest] for key in keys], dim=0
+                ).detach().requires_grad_(False)
+                total_requests += len(requests)
+                total_hits += hits
+        finally:
+            if not self.config.keep_loaded:
+                self.teacher_manager.offload()
+        hit_rate = total_hits / total_requests if total_requests else 1.0
+        return IdentityReferenceTargets(targets_by_backend, hit_rate, total_requests)
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +477,12 @@ def _freeze_module(module) -> None:
         module.eval()
     if hasattr(module, "requires_grad_"):
         module.requires_grad_(False)
+    nested_model = getattr(module, "model", None)
+    if nested_model is not None and nested_model is not module:
+        if hasattr(nested_model, "eval"):
+            nested_model.eval()
+        if hasattr(nested_model, "requires_grad_"):
+            nested_model.requires_grad_(False)
 
 
 def decode_clean_latents(
@@ -222,7 +498,10 @@ def decode_clean_latents(
         _freeze_module(decoder)
         preprocessed = foundation.pre_latent_decode(clean_latents)
         preprocessed = preprocessed.to(device=decoder.device, dtype=decoder.dtype)
-        decoded = decoder.decode(preprocessed)
+        differentiable_decode = getattr(decoder, "decode_differentiable", None)
+        if not callable(differentiable_decode):
+            raise TypeError("identity anchoring requires a TAE decoder with decode_differentiable()")
+        decoded = differentiable_decode(preprocessed)
     elif decode_mode == "vae":
         vae = foundation.get_vae()
         if vae is None:
@@ -281,23 +560,35 @@ class IdentityAnchorRegularizer:
         enabled: bool = False,
         weight: float = 0.05,
         every_n_steps: int = 10,
+        start_step: int = 0,
+        end_step: int = 0,
         ramp_start_step: int = 0,
         ramp_steps: int = 0,
         decode_mode: str = "vae",
+        similarity_mode: str = "nearest",
+        keep_loaded: bool = False,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         if weight < 0:
             raise ValueError("identity anchor weight must be non-negative")
         if ramp_start_step < 0 or ramp_steps < 0:
             raise ValueError("identity anchor ramp values must be non-negative")
+        if start_step < 0 or end_step < 0 or (end_step and end_step < start_step):
+            raise ValueError("identity anchor start/end steps are invalid")
         if decode_mode not in {"vae", "tae"}:
             raise ValueError("identity anchor decode_mode must be 'vae' or 'tae'")
+        if similarity_mode not in {"nearest", "centroid"}:
+            raise ValueError("identity anchor similarity_mode must be 'nearest' or 'centroid'")
         self.teacher = teacher
         self.enabled = bool(enabled and weight > 0)
         self.weight = float(weight)
+        self.start_step = int(start_step)
+        self.end_step = int(end_step)
         self.ramp_start_step = int(ramp_start_step)
         self.ramp_steps = int(ramp_steps)
         self.decode_mode = decode_mode
+        self.similarity_mode = similarity_mode
+        self.keep_loaded = bool(keep_loaded)
         self.clock = clock
         self.teacher.model.eval().requires_grad_(False)
         task = PeriodicAuxiliary(
@@ -322,6 +613,78 @@ class IdentityAnchorRegularizer:
             raise ValueError("unsupported identity anchor state schema")
         self.schedule.load_state_dict(state.get("schedule"))
 
+    @staticmethod
+    def _batch_backend_ids(value: Any, batch_size: int) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return [value] * batch_size
+        if torch.is_tensor(value):
+            value = value.detach().cpu().tolist()
+        if isinstance(value, Sequence):
+            resolved = [str(item) for item in value]
+            if len(resolved) == 1:
+                return resolved * batch_size
+            if len(resolved) != batch_size:
+                raise ValueError("identity anchor backend IDs must match the decoded batch size")
+            return resolved
+        return [str(value)] * batch_size
+
+    def _selected_similarities(
+        self,
+        predicted: torch.Tensor,
+        references: torch.Tensor,
+    ) -> torch.Tensor:
+        references = _pool_identity_features(references).detach().to(predicted.device, predicted.dtype)
+        if references.shape[-1] != predicted.shape[-1]:
+            raise ValueError("cached identity target feature width does not match Sapiens2 teacher output")
+        if self.similarity_mode == "centroid":
+            centroid = F.normalize(references.mean(dim=0, keepdim=True), dim=-1, eps=1e-8)
+            return (predicted * centroid).sum(dim=-1)
+        return (predicted @ references.transpose(0, 1)).max(dim=1).values
+
+    def _identity_raw_loss(
+        self,
+        predicted: torch.Tensor,
+        targets: torch.Tensor | Sequence[torch.Tensor] | Mapping[str, torch.Tensor],
+        prepared_batch: Mapping,
+    ) -> tuple[torch.Tensor, int]:
+        if isinstance(targets, Mapping):
+            backend_ids = self._batch_backend_ids(prepared_batch.get("data_backend_id"), predicted.shape[0])
+            if backend_ids is None:
+                if IDENTITY_SHARED_BACKEND not in targets:
+                    raise RuntimeError("per-backend identity targets require data_backend_id in the training batch")
+                selected = self._selected_similarities(predicted, targets[IDENTITY_SHARED_BACKEND])
+                return (1 - selected).mean(), 1
+            losses = []
+            used = set()
+            for backend_id in sorted(set(backend_ids)):
+                references = targets.get(backend_id, targets.get(IDENTITY_SHARED_BACKEND))
+                if references is None:
+                    raise RuntimeError(f"no cached Sapiens2 identity references for backend {backend_id!r}")
+                indices = [index for index, candidate in enumerate(backend_ids) if candidate == backend_id]
+                similarities = self._selected_similarities(predicted[indices], references)
+                losses.append((1 - similarities).sum())
+                used.add(backend_id)
+            return torch.stack(losses).sum() / predicted.shape[0], len(used)
+        if isinstance(targets, (list, tuple)):
+            targets = torch.cat([_pool_identity_features(target) for target in targets], dim=0)
+        similarities = self._selected_similarities(predicted, targets)
+        return (1 - similarities).mean(), 1
+
+    def _offload_after_backward(self, images: torch.Tensor) -> None:
+        if self.keep_loaded:
+            return
+
+        def offload(gradient):
+            self.teacher.offload()
+            return gradient
+
+        if images.requires_grad:
+            images.register_hook(offload)
+        else:
+            self.teacher.offload()
+
     def compute_loss(
         self,
         *,
@@ -332,9 +695,12 @@ class IdentityAnchorRegularizer:
         optimizer_step_boundary: bool,
     ) -> tuple[torch.Tensor | None, dict[str, float]]:
         optimizer_step = int(global_step) + 1
+        within_window = optimizer_step >= self.start_step and (
+            self.end_step == 0 or optimizer_step <= self.end_step
+        )
         due = self.schedule.due(
             optimizer_step,
-            optimizer_step_completed=bool(optimizer_step_boundary),
+            optimizer_step_completed=bool(optimizer_step_boundary and within_window),
         )
         if not due:
             return None, {
@@ -361,22 +727,21 @@ class IdentityAnchorRegularizer:
 
         self.teacher.to(images.device)
         teacher_started = self.clock()
-        predicted_features = _pool_identity_features(self.teacher.features(images))
-        teacher_seconds = max(0.0, self.clock() - teacher_started)
-        if isinstance(targets, (list, tuple)):
-            target_features = torch.cat([_pool_identity_features(target) for target in targets], dim=0)
-        else:
-            target_features = _pool_identity_features(targets)
-        target_features = target_features.detach().to(predicted_features.device, predicted_features.dtype)
-        if target_features.shape[-1] != predicted_features.shape[-1]:
-            raise ValueError("cached identity target feature width does not match Sapiens2 teacher output")
-
-        similarities = predicted_features @ target_features.transpose(0, 1)
-        raw_loss = (1 - similarities.max(dim=1).values).mean()
+        try:
+            predicted_features = _pool_identity_features(self.teacher.features(images))
+            teacher_seconds = max(0.0, self.clock() - teacher_started)
+            raw_loss, backend_count = self._identity_raw_loss(predicted_features, targets, prepared_batch)
+        except BaseException:
+            if not self.keep_loaded:
+                self.teacher.offload()
+            raise
         effective_weight = self._effective_weight(optimizer_step)
         identity_loss = raw_loss * effective_weight
         if not torch.isfinite(identity_loss):
+            if not self.keep_loaded:
+                self.teacher.offload()
             raise FloatingPointError("Sapiens2 identity loss is non-finite")
+        self._offload_after_backward(images)
 
         allocated_mb = reserved_mb = 0.0
         if images.device.type == "cuda" and torch.cuda.is_available():
@@ -393,6 +758,7 @@ class IdentityAnchorRegularizer:
             "sapiens2_identity/cache_hit_rate": float(
                 prepared_batch.get("sapiens2_identity_cache_hit_rate", 1.0)
             ),
+            "sapiens2_identity/reference_backend_count": float(backend_count),
             "sapiens2_identity/peak_allocated_mb": allocated_mb,
             "sapiens2_identity/peak_reserved_mb": reserved_mb,
         }

@@ -48,9 +48,13 @@ and lifecycle integration in its dedicated feature change.
 
 ### Sapiens2 Identity Anchor
 
-Identity preservation using the official Sapiens2 1B pretraining checkpoint.
-Its feature change owns asset preflight, reference embedding caches, scheduling,
-and loss integration.
+Identity preservation using the pinned official `facebook/sapiens2-pretrain-1b`
+checkpoint. The project is globally opt-in and reports missing shared or
+per-backend reference assets before training. Its canonical controls begin at
+`sapiens2_identity_anchor_enabled`; the maintained Krea preset supplies only
+public behavioral values and preserves private reference/cache paths. Bounded,
+fingerprinted embeddings are written atomically, and the auxiliary loss runs on
+optimizer-step cadence with differentiable TAE or VAE decoding.
 
 ### Sapiens2 Dense Anchors
 

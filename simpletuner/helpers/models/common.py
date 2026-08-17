@@ -51,7 +51,11 @@ from simpletuner.helpers.training.custom_schedule import (
 )
 from simpletuner.helpers.training.deepspeed import deepspeed_zero_init_disabled_context_manager, prepare_model_for_deepspeed
 from simpletuner.helpers.training.flow_match import fix_flow_match_euler_schedule_bounds
-from simpletuner.helpers.training.identity_anchor import IdentityAnchorRegularizer
+from simpletuner.helpers.training.identity_anchor import (
+    IdentityAnchorConfig,
+    IdentityAnchorRegularizer,
+    IdentityReferencePreflight,
+)
 from simpletuner.helpers.training.layersync import LayerSyncRegularizer
 from simpletuner.helpers.training.lora_format import (
     PEFTLoRAFormat,
@@ -3017,6 +3021,9 @@ class ModelFoundation(ABC):
         logger.info("Unloading all model components...")
         self._group_offload_configured = False
         self._close_crepa_regularizer()
+        close_identity = getattr(self, "_close_identity_anchor_regularizer", None)
+        if callable(close_identity):
+            close_identity()
 
         # Unload VAE
         self.unload_vae()
@@ -5608,7 +5615,18 @@ class ModelFoundation(ABC):
             )
 
         batch = self.prepare_batch_conditions(batch=batch, state=state)
+        batch = self._attach_identity_reference_targets(batch)
 
+        return batch
+
+    def _attach_identity_reference_targets(self, batch: dict) -> dict:
+        identity_targets = getattr(self, "_identity_reference_targets", None)
+        if not identity_targets:
+            return batch
+        batch["sapiens2_identity_targets"] = identity_targets
+        batch["sapiens2_identity_cache_hit_rate"] = float(
+            getattr(self, "_identity_reference_cache_hit_rate", 1.0)
+        )
         return batch
 
     @torch.no_grad()
@@ -6297,11 +6315,77 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self._group_offload_configured = False
         self.crepa_regularizer: Optional[CrepaRegularizer] = None
         self.urepa_regularizer: Optional["UrepaRegularizer"] = None
+        self._identity_teacher_manager = None
+        self._identity_reference_targets = None
+        self._identity_reference_cache_hit_rate = 1.0
 
     def post_model_load_setup(self):
         super().post_model_load_setup()
         self._init_crepa_regularizer()
         self._init_urepa_regularizer()
+        self._init_identity_anchor_regularizer()
+
+    def _identity_heartbeat(self, event: Mapping[str, Any]) -> None:
+        logger.info(
+            "Sapiens2 identity preflight: operation=%s elapsed=%.1fs current=%s total=%s",
+            event.get("operation", "unknown"),
+            float(event.get("elapsed_seconds", 0.0)),
+            event.get("current", "-"),
+            event.get("total", "-"),
+        )
+
+    def _close_identity_anchor_regularizer(self) -> None:
+        manager = getattr(self, "_identity_teacher_manager", None)
+        if manager is not None:
+            manager.unload()
+        self._identity_teacher_manager = None
+        self._identity_reference_targets = None
+        self._identity_reference_cache_hit_rate = 1.0
+        self.identity_anchor_regularizer = None
+
+    def _init_identity_anchor_regularizer(self) -> None:
+        from simpletuner.helpers.training.sapiens2 import Sapiens2TeacherManager
+
+        self._close_identity_anchor_regularizer()
+        identity_config = IdentityAnchorConfig.from_config(self.config)
+        if not identity_config.enabled:
+            return
+        configured_hf_cache = getattr(self.config, "cache_dir", None)
+        manager = Sapiens2TeacherManager(
+            cache_dir=configured_hf_cache or "~/.cache/huggingface/hub",
+            heartbeat_callback=self._identity_heartbeat,
+        )
+        self._identity_teacher_manager = manager
+        preflight = IdentityReferencePreflight(
+            config=identity_config,
+            teacher_manager=manager,
+            accelerator=self.accelerator,
+            heartbeat_callback=self._identity_heartbeat,
+        )
+        try:
+            prepared = preflight.prepare()
+        except BaseException:
+            self._close_identity_anchor_regularizer()
+            raise
+        teacher = manager.teacher
+        if teacher is None:
+            self._close_identity_anchor_regularizer()
+            raise RuntimeError("Sapiens2 identity preflight completed without a resident teacher")
+        self._identity_reference_targets = dict(prepared.targets_by_backend)
+        self._identity_reference_cache_hit_rate = prepared.cache_hit_rate
+        self.identity_anchor_regularizer = IdentityAnchorRegularizer(
+            teacher=teacher,
+            enabled=identity_config.enabled,
+            weight=identity_config.weight,
+            every_n_steps=identity_config.every_n_steps,
+            start_step=identity_config.start_step,
+            end_step=identity_config.end_step,
+            ramp_start_step=identity_config.ramp_start_step,
+            ramp_steps=identity_config.ramp_steps,
+            decode_mode=identity_config.decode_mode,
+            similarity_mode=identity_config.similarity_mode,
+            keep_loaded=identity_config.keep_loaded,
+        )
 
     def _init_crepa_regularizer(self):
         self._close_crepa_regularizer()

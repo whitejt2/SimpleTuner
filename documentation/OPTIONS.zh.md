@@ -1357,6 +1357,87 @@ Flux Kontext 的验证也始终走这条基于条件的路径。使用 `--eval_d
 
 ---
 
+## Sapiens2 1B 身份锚定
+
+此实验性辅助损失每10个优化器步骤解码一次预测的干净图像，并将冻结的
+`facebook/sapiens2-pretrain-1b` 特征与精选参考图像比较。全局默认关闭；维护的Krea预设使用最近参考、
+TAE解码、权重 `0.05` 和 `keep_loaded=false`。
+
+固定模型约5.82 GB，存入 `--cache_dir`。参考嵌入默认位于
+`~/.cache/simpletuner/sapiens2_identity`，采用 `0600` 权限和原子写入。官方预处理为1024×768双线性缩放及
+ImageNet均值/标准差。优化循环前的预检会在参考缺失、映射无效、缓存损坏/过期、修订未固定或使用非1B
+模型时停止训练。`sapiens2_identity/` 指标包含损失、权重、步骤、耗时、缓存命中率和显存。
+
+### `--sapiens2_identity_anchor_enabled`
+
+启用身份锚定；默认 `false`。启用时必须提供共享或按后端参考。
+
+### `--sapiens2_identity_repo`
+
+精确仓库；仅支持 `facebook/sapiens2-pretrain-1b`。
+
+### `--sapiens2_identity_revision`
+
+40字符固定SHA；默认 `267ee98834051d5a25ccef32bddbe9748f701c28`。
+
+### `--sapiens2_identity_reference_dir`
+
+精选参考图像的共享目录。
+
+### `--sapiens2_identity_cache_dir`
+
+原子参考嵌入的可选根目录；不会写入公共预设。
+
+### `--sapiens2_identity_reference_map`
+
+将数据后端ID映射到参考目录的可选JSON对象。
+
+### `--sapiens2_identity_cache_map`
+
+将相同ID映射到缓存根目录的可选JSON对象。
+
+### `--sapiens2_identity_weight`
+
+非负损失乘数；默认 `0.05`。
+
+### `--sapiens2_identity_start_step`
+
+首个可运行步骤；默认 `0`。
+
+### `--sapiens2_identity_end_step`
+
+最后可运行步骤；`0` 表示无上限。
+
+### `--sapiens2_identity_every_n_steps`
+
+正的优化器步骤间隔；默认 `10`，不计梯度累积微步骤。
+
+### `--sapiens2_identity_ramp_start_step`
+
+线性权重渐增开始步骤；默认 `0`。
+
+### `--sapiens2_identity_ramp_steps`
+
+渐增长度；`0` 表示禁用。
+
+### `--sapiens2_identity_similarity_mode`
+
+`nearest`（默认）或 `centroid`。
+
+### `--sapiens2_identity_decode_mode`
+
+`tae`（默认、可微且更快）或 `vae`（开销更高）。
+
+### `--sapiens2_identity_keep_loaded`
+
+在加速器上保留1B教师；默认 `false`，辅助反向传播完成后卸载。
+
+### `--sapiens2_identity_max_reference_images`
+
+每个身份的排序参考上限；默认 `64`。
+
+---
+
 ## 🎯 CREPA（Cross-frame Representation Alignment）
 
 CREPA 是一种用于视频扩散模型微调的正则化技术，通过将隐藏状态与相邻帧的预训练视觉特征对齐来提升时间一致性。基于论文 ["Cross-Frame Representation Alignment for Fine-Tuning Video Diffusion Models"](https://arxiv.org/abs/2506.09229)。

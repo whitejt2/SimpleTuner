@@ -1,7 +1,9 @@
 """Tests for read-only experimental Projects catalog aggregation."""
 
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 from simpletuner.simpletuner_sdk.server.services.experimental_projects_service import (
     ExperimentalProjectsService,
@@ -103,6 +105,35 @@ class ExperimentalProjectsServiceTests(unittest.TestCase):
         service.get_feature("cradio-repa", config)
 
         self.assertEqual(config["nested"]["value"], "safe")
+
+    def test_sapiens2_identity_reports_missing_and_ready_reference_assets(self):
+        from simpletuner.simpletuner_sdk.server.services.experimental_projects_service import (
+            sapiens2_identity_preflight,
+        )
+
+        service = self.make_service(preflight_probes={"sapiens2-identity": sapiens2_identity_preflight})
+        missing = service.get_feature(
+            "sapiens2-identity",
+            {"model_family": "krea2", "sapiens2_identity_anchor_enabled": True},
+        )
+        self.assertEqual(FeatureReadiness.NEEDS_CONFIGURATION, missing.readiness)
+        self.assertIn("missing_references", {check.code for check in missing.checks})
+
+        with tempfile.TemporaryDirectory() as directory:
+            reference_dir = Path(directory) / "refs"
+            reference_dir.mkdir()
+            (reference_dir / "reference.png").write_bytes(b"placeholder")
+            ready = service.get_feature(
+                "sapiens2-identity",
+                {
+                    "model_family": "krea2",
+                    "sapiens2_identity_anchor_enabled": True,
+                    "sapiens2_identity_reference_dir": str(reference_dir),
+                },
+            )
+
+        self.assertEqual(FeatureReadiness.READY, ready.readiness)
+        self.assertEqual((), ready.checks)
 
 
 if __name__ == "__main__":

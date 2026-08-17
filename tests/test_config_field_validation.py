@@ -3,6 +3,7 @@
 
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from simpletuner.simpletuner_sdk.server.services.training_service import build_config_bundle
@@ -227,6 +228,140 @@ class TestCrepaVisionProviderField(unittest.TestCase):
             with self.subTest(value=value):
                 errors = self.registry.validate_field_value("crepa_encoder", value)
                 self.assertEqual(errors, ["Use a supported DINOv2/Qwen-VL identifier or RADIO provider URI."])
+
+
+class TestSapiens2IdentityFields(unittest.TestCase):
+    """Ensure identity anchoring is globally opt-in and pinned to Sapiens2 1B."""
+
+    def setUp(self):
+        from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
+
+        self.registry = FieldRegistry()
+
+    def test_exact_asset_and_behavior_defaults(self):
+        from simpletuner.helpers.training.sapiens2 import SAPIENS2_PRETRAIN_1B_REVISION
+
+        expected = {
+            "sapiens2_identity_anchor_enabled": False,
+            "sapiens2_identity_repo": "facebook/sapiens2-pretrain-1b",
+            "sapiens2_identity_revision": SAPIENS2_PRETRAIN_1B_REVISION,
+            "sapiens2_identity_weight": 0.05,
+            "sapiens2_identity_every_n_steps": 10,
+            "sapiens2_identity_ramp_start_step": 0,
+            "sapiens2_identity_ramp_steps": 0,
+            "sapiens2_identity_similarity_mode": "nearest",
+            "sapiens2_identity_decode_mode": "tae",
+            "sapiens2_identity_keep_loaded": False,
+            "sapiens2_identity_max_reference_images": 64,
+        }
+        for name, default in expected.items():
+            with self.subTest(name=name):
+                field = self.registry.get_field(name)
+                self.assertIsNotNone(field)
+                self.assertEqual(default, field.default_value)
+
+    def test_asset_and_range_validation(self):
+        valid_revision = "a" * 40
+        self.assertEqual(
+            [],
+            self.registry.validate_field_value("sapiens2_identity_repo", "facebook/sapiens2-pretrain-1b"),
+        )
+        self.assertTrue(
+            self.registry.validate_field_value("sapiens2_identity_repo", "facebook/sapiens2-pretrain-0.3b")
+        )
+        self.assertEqual([], self.registry.validate_field_value("sapiens2_identity_revision", valid_revision))
+        self.assertTrue(self.registry.validate_field_value("sapiens2_identity_revision", "main"))
+        for name, invalid in (
+            ("sapiens2_identity_weight", -0.1),
+            ("sapiens2_identity_every_n_steps", 0),
+            ("sapiens2_identity_ramp_start_step", -1),
+            ("sapiens2_identity_ramp_steps", -1),
+            ("sapiens2_identity_max_reference_images", 0),
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(self.registry.validate_field_value(name, invalid))
+
+    def test_reference_and_cache_controls_are_canonical_cli_fields(self):
+        for name in (
+            "sapiens2_identity_reference_dir",
+            "sapiens2_identity_cache_dir",
+            "sapiens2_identity_reference_map",
+            "sapiens2_identity_cache_map",
+            "sapiens2_identity_start_step",
+            "sapiens2_identity_end_step",
+        ):
+            with self.subTest(name=name):
+                field = self.registry.get_field(name)
+                self.assertIsNotNone(field)
+                self.assertEqual(f"--{name}", field.arg_name)
+
+    def test_cli_parser_preserves_identity_paths_maps_and_cadence(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(
+            [
+                "--model_family",
+                "krea2",
+                "--output_dir",
+                "/tmp/simpletuner-test",
+                "--model_type",
+                "lora",
+                "--optimizer",
+                "adamw_bf16",
+                "--data_backend_config",
+                "/tmp/backend.json",
+                "--sapiens2_identity_anchor_enabled",
+                "true",
+                "--sapiens2_identity_reference_dir",
+                "/private/references",
+                "--sapiens2_identity_reference_map",
+                '{"subject-a": "/private/a"}',
+                "--sapiens2_identity_every_n_steps",
+                "10",
+            ]
+        )
+
+        self.assertTrue(args.sapiens2_identity_anchor_enabled)
+        self.assertEqual("/private/references", args.sapiens2_identity_reference_dir)
+        self.assertEqual('{"subject-a": "/private/a"}', args.sapiens2_identity_reference_map)
+        self.assertEqual(10, args.sapiens2_identity_every_n_steps)
+
+    def test_all_options_translations_document_every_identity_field(self):
+        documentation = Path(__file__).resolve().parents[1] / "documentation"
+        files = (
+            "OPTIONS.md",
+            "OPTIONS.es.md",
+            "OPTIONS.hi.md",
+            "OPTIONS.ja.md",
+            "OPTIONS.pt-BR.md",
+            "OPTIONS.zh.md",
+        )
+        fields = (
+            "sapiens2_identity_anchor_enabled",
+            "sapiens2_identity_repo",
+            "sapiens2_identity_revision",
+            "sapiens2_identity_reference_dir",
+            "sapiens2_identity_cache_dir",
+            "sapiens2_identity_reference_map",
+            "sapiens2_identity_cache_map",
+            "sapiens2_identity_weight",
+            "sapiens2_identity_start_step",
+            "sapiens2_identity_end_step",
+            "sapiens2_identity_every_n_steps",
+            "sapiens2_identity_ramp_start_step",
+            "sapiens2_identity_ramp_steps",
+            "sapiens2_identity_similarity_mode",
+            "sapiens2_identity_decode_mode",
+            "sapiens2_identity_keep_loaded",
+            "sapiens2_identity_max_reference_images",
+        )
+        for filename in files:
+            rendered = (documentation / filename).read_text(encoding="utf-8")
+            with self.subTest(filename=filename):
+                for field in fields:
+                    self.assertIn(f"### `--{field}`", rendered)
+                self.assertTrue("5.82" in rendered or "5,82" in rendered)
+                self.assertIn("sapiens2_identity/", rendered)
 
 
 if __name__ == "__main__":

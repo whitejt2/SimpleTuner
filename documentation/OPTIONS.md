@@ -1358,6 +1358,96 @@ See the [DATALOADER.md](DATALOADER.md#automatic-dataset-oversubscription) guide 
 
 ---
 
+## Sapiens2 1B identity anchoring
+
+This experimental auxiliary loss decodes the predicted clean image every ten optimizer steps and compares frozen
+`facebook/sapiens2-pretrain-1b` features with curated reference images. It is globally disabled; the maintained Krea
+preset enables it with nearest-reference similarity, TAE decode, weight `0.05`, and `keep_loaded=false`.
+
+The pinned model download is about 5.82 GB (`model.safetensors`, configuration, and processor metadata). Hugging Face
+stores it under `--cache_dir`; fingerprinted reference embeddings default to
+`~/.cache/simpletuner/sapiens2_identity`. References use the official 1024×768 bilinear preprocessing and ImageNet
+mean/std. Reference selection is sorted and bounded, and cache identities include source content, preprocessing,
+repository, revision, feature layer, and schema. Cache writes are atomic and private (`0600`).
+
+Preflight runs before the optimizer loop. Missing/empty reference directories, malformed maps, corrupt/stale cache
+entries, unpinned revisions, or non-1B substitutions stop the run instead of silently disabling the loss. Metrics use
+the `sapiens2_identity/` prefix and include loss, weight, running state, optimizer step, decode/teacher time, cache-hit
+rate, reference-backend count, and peak allocated/reserved VRAM.
+
+### `--sapiens2_identity_anchor_enabled`
+
+Enable the anchor. Default: `false`. At least one shared or per-backend reference directory is required when enabled.
+
+### `--sapiens2_identity_repo`
+
+Exact teacher repository. Default and only supported value: `facebook/sapiens2-pretrain-1b`.
+
+### `--sapiens2_identity_revision`
+
+Pinned 40-character lowercase Hub commit SHA. The maintained default is
+`267ee98834051d5a25ccef32bddbe9748f701c28`.
+
+### `--sapiens2_identity_reference_dir`
+
+Shared local directory of curated `.bmp`, `.jpeg`, `.jpg`, `.png`, or `.webp` reference images.
+
+### `--sapiens2_identity_cache_dir`
+
+Optional shared root for atomic reference embeddings. It is intentionally omitted from the public preset.
+
+### `--sapiens2_identity_reference_map`
+
+Optional JSON object mapping data-backend IDs to separate reference directories.
+
+### `--sapiens2_identity_cache_map`
+
+Optional JSON object mapping the same backend IDs to separate cache roots.
+
+### `--sapiens2_identity_weight`
+
+Loss multiplier. Default: `0.05`; must be non-negative.
+
+### `--sapiens2_identity_start_step`
+
+First eligible optimizer step. Default: `0`.
+
+### `--sapiens2_identity_end_step`
+
+Last eligible optimizer step. Default: `0`, meaning no upper limit.
+
+### `--sapiens2_identity_every_n_steps`
+
+Optimizer-step cadence, independent of gradient-accumulation microsteps. Default: `10`; must be positive.
+
+### `--sapiens2_identity_ramp_start_step`
+
+Optimizer step where the linear weight ramp begins. Default: `0`.
+
+### `--sapiens2_identity_ramp_steps`
+
+Number of optimizer steps needed to reach full weight. Default: `0`, which disables ramping.
+
+### `--sapiens2_identity_similarity_mode`
+
+`nearest` (default) compares each prediction with its closest reference; `centroid` compares it with the normalized
+mean reference.
+
+### `--sapiens2_identity_decode_mode`
+
+`tae` (default) uses the differentiable Tiny Autoencoder path; `vae` uses the frozen training VAE at higher cost.
+
+### `--sapiens2_identity_keep_loaded`
+
+Keep the frozen 1B teacher on the accelerator between scheduled events. Default: `false`; it is offloaded only after
+the auxiliary backward pass completes.
+
+### `--sapiens2_identity_max_reference_images`
+
+Maximum sorted references per shared directory or backend. Default: `64`; must be positive.
+
+---
+
 ## 🎯 CREPA (Cross-frame Representation Alignment)
 
 CREPA is a regularization technique for fine-tuning video diffusion models that improves temporal consistency by aligning hidden states with pretrained visual features from adjacent frames. Based on the paper ["Cross-Frame Representation Alignment for Fine-Tuning Video Diffusion Models"](https://arxiv.org/abs/2506.09229).

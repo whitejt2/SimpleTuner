@@ -11,6 +11,7 @@ from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_PRETRAIN_1B_REPO,
     SAPIENS2_PRETRAIN_1B_REVISION,
     Sapiens2AssetSpec,
+    Sapiens2AssetInventory,
     Sapiens2PreprocessSpec,
     Sapiens2TeacherManager,
 )
@@ -37,6 +38,10 @@ class FakeModel(torch.nn.Module):
         super().__init__()
         self.projection = torch.nn.Linear(3, 4, bias=False)
         self.moves = []
+        self.gradient_checkpointing_kwargs = None
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        self.gradient_checkpointing_kwargs = gradient_checkpointing_kwargs
 
     def to(self, *args, **kwargs):
         self.moves.append((args, kwargs))
@@ -132,6 +137,7 @@ class Sapiens2TeacherManagerTests(unittest.TestCase):
         self.assertFalse(teacher.model.training)
         self.assertTrue(all(parameter.dtype == torch.bfloat16 for parameter in teacher.model.parameters()))
         self.assertTrue(all(not parameter.requires_grad for parameter in teacher.model.parameters()))
+        self.assertEqual({"use_reentrant": False}, teacher.model.gradient_checkpointing_kwargs)
 
     def test_tensor_preprocessing_is_differentiable_and_matches_metadata(self):
         harness = LoaderHarness()
@@ -207,6 +213,45 @@ class Sapiens2TeacherManagerTests(unittest.TestCase):
         self.assertGreaterEqual(len(load_events), 4)
         self.assertGreaterEqual(len(precompute_events), 3)
         self.assertTrue(all(event["elapsed_seconds"] >= 0 for event in events))
+
+    def test_inventory_reports_expected_and_cached_bytes_without_paths(self):
+        harness = LoaderHarness()
+        events = []
+        with tempfile.TemporaryDirectory() as cache_dir:
+            snapshot = (
+                Path(cache_dir)
+                / "models--facebook--sapiens2-pretrain-1b"
+                / "snapshots"
+                / SAPIENS2_PRETRAIN_1B_REVISION
+            )
+            snapshot.mkdir(parents=True)
+            (snapshot / "config.json").write_bytes(b"config")
+            (snapshot / "preprocessor_config.json").write_bytes(b"processor")
+            (snapshot / "model.safetensors").write_bytes(b"weights")
+            info = SimpleNamespace(
+                siblings=[
+                    SimpleNamespace(rfilename="config.json", size=6),
+                    SimpleNamespace(rfilename="preprocessor_config.json", size=9),
+                    SimpleNamespace(rfilename="model.safetensors", size=7),
+                    SimpleNamespace(rfilename="README.md", size=1000),
+                ]
+            )
+            manager = self._manager(
+                harness,
+                cache_dir,
+                heartbeat_callback=events.append,
+                model_info_loader=lambda **_kwargs: info,
+            )
+            manager.load(device="cpu")
+
+        self.assertIsInstance(manager.last_inventory, Sapiens2AssetInventory)
+        self.assertEqual(22, manager.last_inventory.expected_bytes)
+        self.assertEqual(22, manager.last_inventory.actual_bytes)
+        self.assertTrue(manager.last_inventory.complete)
+        inventory_events = [event for event in events if event["operation"] == "sapiens2_asset_inventory"]
+        self.assertEqual(1, len(inventory_events))
+        self.assertEqual(22, inventory_events[0]["expected_bytes"])
+        self.assertNotIn(cache_dir, str(inventory_events[0]))
 
 
 @unittest.skipUnless(

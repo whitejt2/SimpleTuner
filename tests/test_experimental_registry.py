@@ -92,6 +92,17 @@ class ExperimentalRegistryTests(unittest.TestCase):
         self.assertIn("transformers", feature.required_dependencies)
         self.assertIn("huggingface-hub", feature.required_dependencies)
 
+    def test_sapiens2_identity_entry_exposes_canonical_fields_and_exact_loader_dependencies(self):
+        feature = self.registry.get("sapiens2-identity")
+
+        self.assertEqual(UpstreamLifecycle.PARTIAL, feature.lifecycle)
+        self.assertEqual("sapiens2_identity_anchor_enabled", feature.enable_field)
+        self.assertEqual("sapiens2_identity_anchor_enabled", feature.field_names[0])
+        self.assertIn("sapiens2_identity_repo", feature.field_names)
+        self.assertIn("sapiens2_identity_reference_dir", feature.field_names)
+        self.assertIn("transformers", feature.required_dependencies)
+        self.assertIn("huggingface-hub", feature.required_dependencies)
+
 
 if __name__ == "__main__":
     unittest.main()

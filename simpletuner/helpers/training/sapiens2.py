@@ -22,6 +22,17 @@ _PINNED_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
 @dataclass(frozen=True, slots=True)
+class Sapiens2AssetInventory:
+    """Public-safe size and completeness summary for one pinned cached snapshot."""
+
+    expected_bytes: int | None
+    actual_bytes: int
+    file_count: int
+    complete: bool
+    cached_files: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Sapiens2PreprocessSpec:
     """Tensor preprocessing contract published with the 1B pretrain model."""
 
@@ -114,6 +125,9 @@ class Sapiens2PretrainTeacher:
         self.model = model
         self.asset = asset
         self.preprocess_spec = preprocess_spec
+        enable_checkpointing = getattr(self.model, "gradient_checkpointing_enable", None)
+        if callable(enable_checkpointing):
+            enable_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     @property
     def device(self) -> torch.device:
@@ -182,19 +196,25 @@ class Sapiens2TeacherManager:
         cache_dir: Path | str,
         model_loader: Callable | None = None,
         processor_loader: Callable | None = None,
+        model_info_loader: Callable | None = None,
         heartbeat_callback: Callable[[dict], None] | None = None,
         heartbeat_interval: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
         cache_clearer: Callable[[], None] | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser()
+        uses_default_loaders = model_loader is None and processor_loader is None
         self.model_loader = model_loader or self._load_model
         self.processor_loader = processor_loader or self._load_processor
+        self.model_info_loader = model_info_loader or self._load_model_info
+        self._report_remote_inventory = model_info_loader is not None or uses_default_loaders
+        self._verify_cached_assets = uses_default_loaders
         self.heartbeat_callback = heartbeat_callback
         self.heartbeat_interval = heartbeat_interval
         self.clock = clock
         self.cache_clearer = cache_clearer or self._clear_accelerator_cache
         self._teacher: Sapiens2PretrainTeacher | None = None
+        self.last_inventory: Sapiens2AssetInventory | None = None
 
     @staticmethod
     def _load_model(repo_id: str, **kwargs):
@@ -207,6 +227,72 @@ class Sapiens2TeacherManager:
         from transformers import AutoImageProcessor
 
         return AutoImageProcessor.from_pretrained(repo_id, **kwargs)
+
+    @staticmethod
+    def _load_model_info(**kwargs):
+        from huggingface_hub import HfApi
+
+        return HfApi().model_info(files_metadata=True, **kwargs)
+
+    def _snapshot_path(self, spec: Sapiens2AssetSpec) -> Path:
+        repo_folder = f"models--{spec.repo_id.replace('/', '--')}"
+        return self.cache_dir / repo_folder / "snapshots" / spec.revision
+
+    def _expected_bytes(self, spec: Sapiens2AssetSpec, *, local_files_only: bool) -> int | None:
+        if local_files_only or not self._report_remote_inventory:
+            return None
+        try:
+            info = self.model_info_loader(repo_id=spec.repo_id, revision=spec.revision)
+        except Exception:
+            return None
+        siblings = tuple(getattr(info, "siblings", ()))
+        names = {getattr(sibling, "rfilename", "") for sibling in siblings}
+        canonical_single_file = "model.safetensors" in names
+
+        def required(sibling) -> bool:
+            name = getattr(sibling, "rfilename", "")
+            if name in {"config.json", "preprocessor_config.json"}:
+                return True
+            if canonical_single_file:
+                return name == "model.safetensors"
+            return name.startswith("model") and name.endswith((".safetensors", ".bin", ".json"))
+
+        sizes = [getattr(sibling, "size", None) for sibling in siblings if required(sibling)]
+        known = [int(size) for size in sizes if isinstance(size, int) and size >= 0]
+        return sum(known) if known else None
+
+    def _inventory(self, spec: Sapiens2AssetSpec, *, local_files_only: bool) -> Sapiens2AssetInventory:
+        snapshot = self._snapshot_path(spec)
+        files = tuple(sorted(path for path in snapshot.rglob("*") if path.is_file())) if snapshot.is_dir() else ()
+        names = tuple(path.relative_to(snapshot).as_posix() for path in files)
+        actual_bytes = sum(path.stat().st_size for path in files)
+        has_config = "config.json" in names
+        has_processor = "preprocessor_config.json" in names
+        has_weights = any(name.endswith((".safetensors", ".bin")) for name in names)
+        return Sapiens2AssetInventory(
+            expected_bytes=self._expected_bytes(spec, local_files_only=local_files_only),
+            actual_bytes=actual_bytes,
+            file_count=len(files),
+            complete=has_config and has_processor and has_weights,
+            cached_files=names,
+        )
+
+    def _record_inventory(self, spec: Sapiens2AssetSpec, *, local_files_only: bool) -> None:
+        inventory = self._inventory(spec, local_files_only=local_files_only)
+        self.last_inventory = inventory
+        if self.heartbeat_callback is not None:
+            self.heartbeat_callback(
+                {
+                    "operation": "sapiens2_asset_inventory",
+                    "elapsed_seconds": 0.0,
+                    "expected_bytes": inventory.expected_bytes,
+                    "actual_bytes": inventory.actual_bytes,
+                    "file_count": inventory.file_count,
+                    "complete": inventory.complete,
+                }
+            )
+        if self._verify_cached_assets and not inventory.complete:
+            raise RuntimeError("the pinned Sapiens2 cache snapshot is missing config, processor, or model weights")
 
     @staticmethod
     def _clear_accelerator_cache() -> None:
@@ -257,6 +343,7 @@ class Sapiens2TeacherManager:
                     dtype=torch.bfloat16,
                 )
                 model.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
+                self._record_inventory(requested, local_files_only=local_files_only)
         except Exception as exc:
             raise RuntimeError(
                 f"Could not load {requested.repo_id} at pinned revision {requested.revision} "

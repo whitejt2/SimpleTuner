@@ -17,6 +17,8 @@ from typing import Mapping, Sequence
 
 
 CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
+SAPIENS2_IDENTITY_REPO = "facebook/sapiens2-pretrain-1b"
+SAPIENS2_IDENTITY_REVISION = "267ee98834051d5a25ccef32bddbe9748f701c28"
 VERSIONED_PRESET = {
     "model_family": "krea2",
     "crepa_enabled": True,
@@ -29,6 +31,19 @@ VERSIONED_PRESET = {
     "crepa_use_backbone_features": False,
     "crepa_self_flow": False,
     "urepa_enabled": False,
+    "sapiens2_identity_anchor_enabled": True,
+    "sapiens2_identity_repo": SAPIENS2_IDENTITY_REPO,
+    "sapiens2_identity_revision": SAPIENS2_IDENTITY_REVISION,
+    "sapiens2_identity_weight": 0.05,
+    "sapiens2_identity_start_step": 0,
+    "sapiens2_identity_end_step": 0,
+    "sapiens2_identity_every_n_steps": 10,
+    "sapiens2_identity_ramp_start_step": 0,
+    "sapiens2_identity_ramp_steps": 0,
+    "sapiens2_identity_similarity_mode": "nearest",
+    "sapiens2_identity_decode_mode": "tae",
+    "sapiens2_identity_keep_loaded": False,
+    "sapiens2_identity_max_reference_images": 64,
 }
 EXPERIMENTAL_KEYS = tuple(key for key in VERSIONED_PRESET if key != "model_family")
 LEGACY_KEYS_TO_REMOVE = ("crepa_model",)
@@ -75,6 +90,10 @@ def _validate_preset(preset: Mapping) -> dict:
         raise ValueError("The experimental preset cannot select internal CREPA feature sources.")
     if preset["urepa_enabled"] is not False:
         raise ValueError("The Krea 2 experimental preset must keep U-REPA disabled.")
+    if preset["sapiens2_identity_anchor_enabled"] is not True:
+        raise ValueError("The Krea 2 experimental preset must enable Sapiens2 identity anchoring.")
+    if preset["sapiens2_identity_repo"] != SAPIENS2_IDENTITY_REPO:
+        raise ValueError(f"The experimental preset must use {SAPIENS2_IDENTITY_REPO}.")
     if any(type(preset[key]) is not type(expected) or preset[key] != expected for key, expected in VERSIONED_PRESET.items()):
         raise ValueError("The preset does not match this release's versioned values.")
     return dict(preset)

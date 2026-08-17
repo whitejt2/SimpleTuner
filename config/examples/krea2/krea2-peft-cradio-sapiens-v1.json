@@ -9,5 +9,18 @@
   "crepa_encoder_image_size": 512,
   "crepa_use_backbone_features": false,
   "crepa_self_flow": false,
-  "urepa_enabled": false
+  "urepa_enabled": false,
+  "sapiens2_identity_anchor_enabled": true,
+  "sapiens2_identity_repo": "facebook/sapiens2-pretrain-1b",
+  "sapiens2_identity_revision": "267ee98834051d5a25ccef32bddbe9748f701c28",
+  "sapiens2_identity_weight": 0.05,
+  "sapiens2_identity_start_step": 0,
+  "sapiens2_identity_end_step": 0,
+  "sapiens2_identity_every_n_steps": 10,
+  "sapiens2_identity_ramp_start_step": 0,
+  "sapiens2_identity_ramp_steps": 0,
+  "sapiens2_identity_similarity_mode": "nearest",
+  "sapiens2_identity_decode_mode": "tae",
+  "sapiens2_identity_keep_loaded": false,
+  "sapiens2_identity_max_reference_images": 64
 }

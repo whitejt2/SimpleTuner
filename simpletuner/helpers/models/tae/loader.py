@@ -91,6 +91,13 @@ class _BaseTAEDecoder:
     def decode(self, latents: torch.Tensor) -> torch.Tensor:  # pragma: no cover - implemented by subclasses
         raise NotImplementedError
 
+    def decode_differentiable(
+        self, latents: torch.Tensor
+    ) -> torch.Tensor:  # pragma: no cover - implemented by subclasses
+        """Decode while retaining gradients to latents for auxiliary training losses."""
+
+        raise NotImplementedError
+
 
 class ImageTAEDecoder(_BaseTAEDecoder):
     is_video = False
@@ -107,6 +114,18 @@ class ImageTAEDecoder(_BaseTAEDecoder):
             decoded = self.model.decode(latents, return_dict=False)[0]
         decoded = (decoded / 2 + 0.5).clamp_(0, 1)
         return decoded
+
+    def decode_differentiable(self, latents: torch.Tensor) -> torch.Tensor:
+        latents = latents.to(device=self.device, dtype=self.dtype)
+        decode = self.model.decode
+        undecorated = getattr(decode, "__wrapped__", None)
+        output = (
+            undecorated(self.model, latents, return_dict=False)
+            if undecorated
+            else decode(latents, return_dict=False)
+        )
+        decoded = output[0]
+        return (decoded / 2 + 0.5).clamp(0, 1)
 
 
 class Flux2TAEDecoder(_BaseTAEDecoder):
@@ -125,6 +144,10 @@ class Flux2TAEDecoder(_BaseTAEDecoder):
         with torch.no_grad():
             decoded = self.model.decode(latents)
         return decoded
+
+    def decode_differentiable(self, latents: torch.Tensor) -> torch.Tensor:
+        latents = latents.to(device=self.device, dtype=self.dtype)
+        return self.model.decoder(latents).clamp(0, 1)
 
 
 class VideoTAEDecoder(_BaseTAEDecoder):
@@ -149,6 +172,26 @@ class VideoTAEDecoder(_BaseTAEDecoder):
         with torch.no_grad():
             frames = self.model.decode_video(latents, parallel=self.parallel, show_progress_bar=False)
         return frames.clamp_(0, 1)
+
+    def decode_differentiable(self, latents: torch.Tensor) -> torch.Tensor:
+        if latents.ndim == 4:
+            latents = latents.unsqueeze(2)
+        if latents.ndim != 5:
+            raise ValueError(f"Video latents must be rank 5, got shape {latents.shape}")
+        if latents.shape[1] == self.model.latent_channels:
+            latents = latents.permute(0, 2, 1, 3, 4)
+        latents = latents.to(device=self.device, dtype=self.dtype)
+        decode = self.model.decode_video
+        undecorated = getattr(decode, "__wrapped__", None)
+        if undecorated is None:
+            raise RuntimeError("The configured video TAE does not expose a differentiable decode implementation")
+        frames = undecorated(
+            self.model,
+            latents,
+            parallel=self.parallel,
+            show_progress_bar=False,
+        )
+        return frames.clamp(0, 1)
 
 
 def _instantiate_image_decoder(spec: ImageTAESpec, device: torch.device, dtype: torch.dtype) -> ImageTAEDecoder:

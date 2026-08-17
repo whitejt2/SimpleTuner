@@ -20,6 +20,7 @@ from simpletuner.helpers.models.krea2.transformer import Krea2Transformer2DModel
 from simpletuner.helpers.models.registry import ModelRegistry
 from simpletuner.helpers.models.tae.types import VideoTAESpec
 from simpletuner.helpers.musubi_block_swap import apply_musubi_pretrained_defaults
+from simpletuner.helpers.training.sapiens2 import Sapiens2AssetSpec
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.vision_providers import VisionProviderSpec
 
@@ -110,6 +111,27 @@ class Krea2(ImageModelFoundation):
                             "Use a supported DINOv2/Qwen-VL identifier or "
                             "radio:c-radio_v4-h:adaptor=siglip2-g."
                         ),
+                    )
+                )
+
+        if bool(value("sapiens2_identity_anchor_enabled", False)):
+            try:
+                Sapiens2AssetSpec(
+                    repo_id=value("sapiens2_identity_repo", "facebook/sapiens2-pretrain-1b"),
+                    revision=value(
+                        "sapiens2_identity_revision",
+                        "267ee98834051d5a25ccef32bddbe9748f701c28",
+                    ),
+                )
+            except ValueError as exc:
+                field = "sapiens2_identity_repo" if "pretrain-1b" in str(exc) else "sapiens2_identity_revision"
+                results.append(
+                    ValidationResult(
+                        passed=False,
+                        field=field,
+                        message=str(exc),
+                        level="error",
+                        suggestion="Use the exact official Sapiens2 pretrain 1B repository and a pinned commit SHA.",
                     )
                 )
 

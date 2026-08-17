@@ -4,10 +4,12 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from simpletuner.helpers.models.common import ModelFoundation, PredictionTypes
+from simpletuner.helpers.models.common import ImageModelFoundation, ModelFoundation, PredictionTypes
+from simpletuner.helpers.models.tae.loader import VideoTAEDecoder
 from simpletuner.helpers.training.auxiliary_cache import (
     AuxiliaryCacheKey,
     AtomicTensorCache,
@@ -15,7 +17,10 @@ from simpletuner.helpers.training.auxiliary_cache import (
 )
 from simpletuner.helpers.training.identity_anchor import (
     IdentityAnchor,
+    IdentityAnchorConfig,
     IdentityAnchorRegularizer,
+    IdentityReferencePreflight,
+    IdentityReferenceTargets,
     IdentityTargetRequest,
     estimate_clean_latents,
 )
@@ -261,6 +266,124 @@ class IdentityAnchorTests(unittest.TestCase):
         self.assertEqual(0.0, events[-1]["cache_hit_rate"])
 
 
+class IdentityAnchorConfigTests(unittest.TestCase):
+    def test_disabled_defaults_are_exact_1b_and_bounded(self):
+        config = IdentityAnchorConfig.from_config({})
+
+        self.assertFalse(config.enabled)
+        self.assertEqual("facebook/sapiens2-pretrain-1b", config.repo_id)
+        self.assertEqual(Sapiens2AssetSpec().revision, config.revision)
+        self.assertEqual(10, config.every_n_steps)
+        self.assertEqual(0.05, config.weight)
+        self.assertEqual("nearest", config.similarity_mode)
+        self.assertEqual("tae", config.decode_mode)
+        self.assertFalse(config.keep_loaded)
+        self.assertEqual(64, config.max_reference_images)
+
+    def test_enabled_configuration_requires_reference_images(self):
+        with self.assertRaisesRegex(ValueError, "reference"):
+            IdentityAnchorConfig.from_config({"sapiens2_identity_anchor_enabled": True})
+
+    def test_rejects_non_1b_repo_unpinned_revision_and_invalid_ranges(self):
+        base = {"sapiens2_identity_reference_dir": "/references"}
+        invalid = (
+            ({**base, "sapiens2_identity_repo": "facebook/sapiens2-pretrain-0.3b"}, "pretrain-1b"),
+            ({**base, "sapiens2_identity_revision": "main"}, "40-character"),
+            ({**base, "sapiens2_identity_every_n_steps": 0}, "positive"),
+            ({**base, "sapiens2_identity_weight": -0.1}, "non-negative"),
+            ({**base, "sapiens2_identity_max_reference_images": 0}, "positive"),
+            ({**base, "sapiens2_identity_end_step": 4, "sapiens2_identity_start_step": 5}, "end step"),
+        )
+        for values, message in invalid:
+            with self.subTest(values=values), self.assertRaisesRegex(ValueError, message):
+                IdentityAnchorConfig.from_config(values)
+
+    def test_parses_shared_and_per_backend_reference_cache_maps(self):
+        config = IdentityAnchorConfig.from_config(
+            {
+                "sapiens2_identity_reference_dir": "/shared/refs",
+                "sapiens2_identity_cache_dir": "/shared/cache",
+                "sapiens2_identity_reference_map": '{"subject-a": "/refs/a"}',
+                "sapiens2_identity_cache_map": {"subject-a": "/cache/a"},
+            }
+        )
+
+        self.assertEqual({"subject-a": "/refs/a"}, config.reference_map)
+        self.assertEqual({"subject-a": "/cache/a"}, config.cache_map)
+
+
+class IdentityReferencePreflightTests(unittest.TestCase):
+    def test_preflight_is_deterministic_bounded_and_uses_atomic_cache(self):
+        teacher = FakeTeacher()
+        manager = SimpleNamespace(
+            load=lambda **_kwargs: teacher,
+            offload_calls=0,
+        )
+
+        def offload():
+            manager.offload_calls += 1
+
+        manager.offload = offload
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference_dir = root / "references"
+            reference_dir.mkdir()
+            for name in ("c.png", "a.png", "b.png"):
+                (reference_dir / name).write_bytes(name.encode("utf-8"))
+            config = IdentityAnchorConfig.from_config(
+                {
+                    "sapiens2_identity_anchor_enabled": True,
+                    "sapiens2_identity_reference_dir": str(reference_dir),
+                    "sapiens2_identity_cache_dir": str(root / "cache"),
+                    "sapiens2_identity_max_reference_images": 2,
+                }
+            )
+            loaded_paths = []
+
+            def image_loader(path):
+                loaded_paths.append(path.name)
+                value = float(ord(path.name[0]) - ord("a") + 1)
+                return torch.full((1, 3, 4, 4), value)
+
+            preflight = IdentityReferencePreflight(
+                config=config,
+                teacher_manager=manager,
+                accelerator=SimpleNamespace(
+                    device=torch.device("cpu"),
+                    is_main_process=True,
+                    wait_for_everyone=lambda: None,
+                ),
+                image_loader=image_loader,
+            )
+            first = preflight.prepare()
+            second = preflight.prepare()
+
+        self.assertEqual(["a.png", "b.png"], loaded_paths[:2])
+        self.assertEqual({"__shared__"}, set(first.targets_by_backend))
+        self.assertEqual((2, 1, 3), tuple(first.targets_by_backend["__shared__"].shape))
+        torch.testing.assert_close(first.targets_by_backend["__shared__"], second.targets_by_backend["__shared__"])
+        self.assertEqual(2, teacher.calls)
+        self.assertEqual(2, manager.offload_calls)
+
+    def test_missing_reference_directory_fails_before_training(self):
+        config = IdentityAnchorConfig.from_config(
+            {
+                "sapiens2_identity_anchor_enabled": True,
+                "sapiens2_identity_reference_dir": "/definitely/missing/references",
+            }
+        )
+        load_calls = []
+        manager = SimpleNamespace(
+            load=lambda **_kwargs: load_calls.append(True) or FakeTeacher(),
+            offload=lambda: None,
+        )
+        preflight = IdentityReferencePreflight(config=config, teacher_manager=manager)
+
+        with self.assertRaisesRegex(FileNotFoundError, "reference"):
+            preflight.prepare()
+        self.assertEqual([], load_calls)
+
+
 class FakeVAE(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -290,6 +413,22 @@ class FakeTAE(torch.nn.Module):
 
     def decode(self, latents):
         return torch.sigmoid(self.decoder(latents))
+
+    def decode_differentiable(self, latents):
+        return self.decode(latents)
+
+
+class NoGradVideoTAE(torch.nn.Module):
+    latent_channels = 3
+
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+    @torch.no_grad()
+    def decode_video(self, latents, parallel=True, show_progress_bar=False):
+        del parallel, show_progress_bar
+        return torch.sigmoid(latents * self.scale)
 
 
 class FakeFeatureModel(torch.nn.Module):
@@ -331,6 +470,20 @@ class FakeIdentityFoundation:
 
 
 class ConcreteModelFoundation(ModelFoundation):
+    def _encode_prompts(self, prompts, is_negative_prompt=False):
+        raise NotImplementedError
+
+    def convert_negative_text_embed_for_pipeline(self, text_embedding):
+        raise NotImplementedError
+
+    def convert_text_embed_for_pipeline(self, text_embedding):
+        raise NotImplementedError
+
+    def model_predict(self, prepared_batch):
+        raise NotImplementedError
+
+
+class ConcreteImageFoundation(ImageModelFoundation):
     def _encode_prompts(self, prompts, is_negative_prompt=False):
         raise NotImplementedError
 
@@ -467,6 +620,90 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         self.assertTrue(all(parameter.grad is None for parameter in tae.parameters()))
         self.assertTrue(all(not parameter.requires_grad for parameter in tae.parameters()))
 
+    def test_real_video_tae_wrapper_uses_differentiable_decode_path(self):
+        tae_model = NoGradVideoTAE()
+        decoder = VideoTAEDecoder(
+            tae_model,
+            parallel=True,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        self.foundation.get_validation_preview_decoder = lambda: decoder
+        loss, _ = self._regularizer(decode_mode="tae").compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        loss.backward()
+
+        self.assertGreater(self.adapter.weight.grad.abs().sum().item(), 0)
+        self.assertIsNone(tae_model.scale.grad)
+        self.assertFalse(tae_model.scale.requires_grad)
+
+    def test_per_backend_targets_are_routed_per_sample(self):
+        batch = dict(self.prepared_batch)
+        batch["data_backend_id"] = ["subject-a", "subject-b"]
+        batch["sapiens2_identity_targets"] = {
+            "subject-a": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+            "subject-b": torch.tensor([[0.0, 1.0, 0.0, 0.0]]),
+        }
+        loss, metrics = self._regularizer().compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(2.0, metrics["sapiens2_identity/reference_backend_count"])
+
+    def test_centroid_mode_and_start_end_window_are_enforced(self):
+        regularizer = self._regularizer(similarity_mode="centroid", start_step=15, end_step=25)
+        before, _ = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        inside, _ = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=19,
+            optimizer_step_boundary=True,
+        )
+        after, _ = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=29,
+            optimizer_step_boundary=True,
+        )
+
+        self.assertIsNone(before)
+        self.assertIsNotNone(inside)
+        self.assertIsNone(after)
+
+    def test_keep_loaded_false_offloads_teacher_only_after_backward(self):
+        calls = []
+        self.teacher.offload = lambda: calls.append("offload")
+        loss, _ = self._regularizer(keep_loaded=False).compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        self.assertEqual([], calls)
+
+        loss.backward()
+
+        self.assertEqual(["offload"], calls)
+
     def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
         regularizer = self._regularizer()
         ran_at = []
@@ -557,6 +794,63 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         )
         self.assertGreater(total.item(), 2.0)
         self.assertEqual(1.0, metrics["sapiens2_identity/running"])
+
+
+class IdentityFoundationIntegrationTests(unittest.TestCase):
+    def _foundation(self, config):
+        foundation = object.__new__(ConcreteImageFoundation)
+        foundation.config = config
+        foundation.accelerator = SimpleNamespace(
+            device=torch.device("cpu"),
+            is_main_process=True,
+            wait_for_everyone=lambda: None,
+        )
+        foundation.identity_anchor_regularizer = None
+        foundation._identity_teacher_manager = None
+        foundation._identity_reference_targets = None
+        foundation._identity_reference_cache_hit_rate = 1.0
+        return foundation
+
+    def test_disabled_configuration_constructs_no_teacher_or_preflight(self):
+        foundation = self._foundation(SimpleNamespace(sapiens2_identity_anchor_enabled=False))
+        with patch("simpletuner.helpers.training.sapiens2.Sapiens2TeacherManager") as manager:
+            ImageModelFoundation._init_identity_anchor_regularizer(foundation)
+
+        manager.assert_not_called()
+        self.assertIsNone(foundation.identity_anchor_regularizer)
+
+    def test_enabled_configuration_initializes_regularizer_and_attaches_targets(self):
+        config = SimpleNamespace(
+            sapiens2_identity_anchor_enabled=True,
+            sapiens2_identity_reference_dir="/references",
+            sapiens2_identity_weight=0.05,
+            sapiens2_identity_every_n_steps=10,
+            sapiens2_identity_decode_mode="tae",
+        )
+        foundation = self._foundation(config)
+        teacher = make_teacher()
+        manager = SimpleNamespace(teacher=teacher, unload=lambda: None)
+        prepared = IdentityReferenceTargets(
+            targets_by_backend={"__shared__": torch.ones(2, 4)},
+            cache_hit_rate=0.5,
+            reference_count=2,
+        )
+        with (
+            patch(
+                "simpletuner.helpers.training.sapiens2.Sapiens2TeacherManager",
+                return_value=manager,
+            ),
+            patch("simpletuner.helpers.models.common.IdentityReferencePreflight") as preflight,
+        ):
+            preflight.return_value.prepare.return_value = prepared
+            ImageModelFoundation._init_identity_anchor_regularizer(foundation)
+
+        batch = {"data_backend_id": "backend"}
+        attached = ImageModelFoundation._attach_identity_reference_targets(foundation, batch)
+        self.assertIsNotNone(foundation.identity_anchor_regularizer)
+        self.assertIs(attached, batch)
+        self.assertEqual({"__shared__"}, set(attached["sapiens2_identity_targets"]))
+        self.assertEqual(0.5, attached["sapiens2_identity_cache_hit_rate"])
 
 
 if __name__ == "__main__":

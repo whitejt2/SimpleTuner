@@ -1355,6 +1355,88 @@ Flux Kontext の検証もこのコンディショニングベースの経路を�
 
 ---
 
+## Sapiens2 1B アイデンティティアンカー
+
+この実験的な補助損失は、オプティマイザの10ステップごとに予測クリーン画像をデコードし、固定した
+`facebook/sapiens2-pretrain-1b` 特徴を厳選した参照画像と比較します。全体の既定値は無効です。管理対象の
+Kreaプリセットは最近傍参照、TAE、重み `0.05`、`keep_loaded=false` を使用します。
+
+固定モデルは約5.82 GBで `--cache_dir` に保存されます。参照埋め込みの既定先は
+`~/.cache/simpletuner/sapiens2_identity` で、権限 `0600` のアトミック書き込みです。公式前処理は
+1024×768のバイリニア補間とImageNet平均/標準偏差です。最適化前のプリフライトで、参照不足、不正な
+マップ、破損/古いキャッシュ、未固定リビジョン、1B以外のモデルを検出すると停止します。
+`sapiens2_identity/` メトリクスには損失、重み、ステップ、時間、キャッシュ率、VRAMが含まれます。
+
+### `--sapiens2_identity_anchor_enabled`
+
+アンカーを有効化します。既定値 `false`。共有またはバックエンド別参照が必要です。
+
+### `--sapiens2_identity_repo`
+
+正確なリポジトリ。`facebook/sapiens2-pretrain-1b` のみ対応します。
+
+### `--sapiens2_identity_revision`
+
+40文字の固定SHA。既定値 `267ee98834051d5a25ccef32bddbe9748f701c28`。
+
+### `--sapiens2_identity_reference_dir`
+
+厳選した参照画像の共有ディレクトリ。
+
+### `--sapiens2_identity_cache_dir`
+
+アトミック参照埋め込み用の任意ルート。公開プリセットには含まれません。
+
+### `--sapiens2_identity_reference_map`
+
+データバックエンドIDを参照ディレクトリへ対応付ける任意のJSONオブジェクト。
+
+### `--sapiens2_identity_cache_map`
+
+同じIDをキャッシュルートへ対応付ける任意のJSONオブジェクト。
+
+### `--sapiens2_identity_weight`
+
+非負の損失係数。既定値 `0.05`。
+
+### `--sapiens2_identity_start_step`
+
+最初の対象ステップ。既定値 `0`。
+
+### `--sapiens2_identity_end_step`
+
+最後の対象ステップ。`0` は上限なし。
+
+### `--sapiens2_identity_every_n_steps`
+
+正のオプティマイザステップ間隔。既定値 `10`。勾配累積のマイクロステップは数えません。
+
+### `--sapiens2_identity_ramp_start_step`
+
+線形重みランプの開始。既定値 `0`。
+
+### `--sapiens2_identity_ramp_steps`
+
+ランプの長さ。`0` で無効。
+
+### `--sapiens2_identity_similarity_mode`
+
+`nearest`（既定）または `centroid`。
+
+### `--sapiens2_identity_decode_mode`
+
+`tae`（既定、微分可能で高速）または `vae`（高コスト）。
+
+### `--sapiens2_identity_keep_loaded`
+
+1B教師を保持します。既定値 `false` で、補助backward完了後にオフロードします。
+
+### `--sapiens2_identity_max_reference_images`
+
+アイデンティティごとのソート済み参照上限。既定値 `64`。
+
+---
+
 ## 🎯 CREPA（Cross-frame Representation Alignment）
 
 CREPA は動画拡散モデルのファインチューニング向け正則化手法で、隣接フレームの事前学習済み視覚特徴と隠れ状態を整合させることで時間的一貫性を向上させます。論文は ["Cross-Frame Representation Alignment for Fine-Tuning Video Diffusion Models"](https://arxiv.org/abs/2506.09229) を参照してください。

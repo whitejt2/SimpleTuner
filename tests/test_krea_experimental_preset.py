@@ -12,10 +12,11 @@ from unittest.mock import patch
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PRESET_PATH = REPOSITORY_ROOT / "config/examples/krea2/krea2-peft-cradio-sapiens-v1.json"
 CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
+SAPIENS2_REPO = "facebook/sapiens2-pretrain-1b"
 
 
 class KreaExperimentalPresetTests(unittest.TestCase):
-    def test_versioned_public_preset_enables_only_krea_cradio_crepa(self):
+    def test_versioned_public_preset_enables_krea_cradio_and_sapiens2_identity(self):
         from scripts.merge_krea_experimental_preset import load_preset
         from simpletuner.helpers.models.krea2.model import Krea2
 
@@ -26,6 +27,13 @@ class KreaExperimentalPresetTests(unittest.TestCase):
         self.assertEqual(preset["crepa_feature_source"], "encoder")
         self.assertEqual(preset["crepa_encoder"], CRADIO_URI)
         self.assertFalse(preset["urepa_enabled"])
+        self.assertTrue(preset["sapiens2_identity_anchor_enabled"])
+        self.assertEqual(SAPIENS2_REPO, preset["sapiens2_identity_repo"])
+        self.assertEqual(10, preset["sapiens2_identity_every_n_steps"])
+        self.assertEqual(0.05, preset["sapiens2_identity_weight"])
+        self.assertEqual("nearest", preset["sapiens2_identity_similarity_mode"])
+        self.assertEqual("tae", preset["sapiens2_identity_decode_mode"])
+        self.assertFalse(preset["sapiens2_identity_keep_loaded"])
         self.assertEqual(Krea2._validate_krea2_specific(preset), [])
 
     def test_public_preset_contains_no_private_or_operational_values(self):
@@ -43,6 +51,10 @@ class KreaExperimentalPresetTests(unittest.TestCase):
                 "hub_model_id",
                 "hub_token",
                 "validation_prompt",
+                "sapiens2_identity_reference_dir",
+                "sapiens2_identity_cache_dir",
+                "sapiens2_identity_reference_map",
+                "sapiens2_identity_cache_map",
             }.intersection(preset)
         )
 
@@ -61,6 +73,10 @@ class KreaExperimentalPresetTests(unittest.TestCase):
             "hub_token",
             "validation_prompt",
             "validation_steps",
+            "sapiens2_identity_reference_dir",
+            "sapiens2_identity_cache_dir",
+            "sapiens2_identity_reference_map",
+            "sapiens2_identity_cache_map",
         ):
             with self.subTest(key=key):
                 self.assertEqual(merged[key], active[key])
@@ -68,6 +84,8 @@ class KreaExperimentalPresetTests(unittest.TestCase):
         self.assertEqual(set(changes), expected_changes)
         self.assertEqual(merged["crepa_encoder"], CRADIO_URI)
         self.assertFalse(merged["urepa_enabled"])
+        self.assertTrue(merged["sapiens2_identity_anchor_enabled"])
+        self.assertEqual(SAPIENS2_REPO, merged["sapiens2_identity_repo"])
 
     def test_merge_removes_legacy_alias_that_would_override_canonical_provider(self):
         from scripts.merge_krea_experimental_preset import load_preset, merge_preset
@@ -172,6 +190,10 @@ class KreaExperimentalPresetTests(unittest.TestCase):
             "hub_token": "SECRET_VALUE",
             "validation_prompt": "retain this prompt",
             "validation_steps": 25,
+            "sapiens2_identity_reference_dir": "/srv/private/references",
+            "sapiens2_identity_cache_dir": "/srv/private/identity-cache",
+            "sapiens2_identity_reference_map": {"subject-a": "/srv/private/a"},
+            "sapiens2_identity_cache_map": {"subject-a": "/srv/private/cache-a"},
             "crepa_enabled": False,
             "crepa_encoder": "dinov2_vitg14",
             "urepa_enabled": False,

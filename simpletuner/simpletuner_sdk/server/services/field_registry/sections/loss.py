@@ -117,6 +117,232 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
         )
     )
 
+    identity_dependency = [
+        FieldDependency(field="sapiens2_identity_anchor_enabled", operator="equals", value=True)
+    ]
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_anchor_enabled",
+            arg_name="--sapiens2_identity_anchor_enabled",
+            ui_label="Enable Sapiens2 Identity Anchor",
+            field_type=FieldType.CHECKBOX,
+            tab="training",
+            section="loss_functions",
+            default_value=False,
+            help_text="Periodically align decoded clean-image features to curated Sapiens2 1B reference embeddings.",
+            tooltip=(
+                "Experimental subject-identity regularizer. Reference embeddings are prepared before training starts."
+            ),
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.0,
+            documentation="OPTIONS.md#--sapiens2_identity_anchor_enabled",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_repo",
+            arg_name="--sapiens2_identity_repo",
+            ui_label="Sapiens2 Identity Repository",
+            field_type=FieldType.TEXT,
+            tab="training",
+            section="loss_functions",
+            default_value="facebook/sapiens2-pretrain-1b",
+            validation_rules=[
+                ValidationRule(
+                    ValidationRuleType.PATTERN,
+                    value=r"^facebook/sapiens2-pretrain-1b$",
+                    message="Identity anchoring requires facebook/sapiens2-pretrain-1b.",
+                )
+            ],
+            dependencies=identity_dependency,
+            help_text="Exact official Sapiens2 pretrain 1B teacher repository; smaller checkpoints are unsupported.",
+            tooltip=(
+                "This field is visible for reproducibility but intentionally accepts only the maintained 1B asset."
+            ),
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.01,
+            documentation="OPTIONS.md#--sapiens2_identity_repo",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_revision",
+            arg_name="--sapiens2_identity_revision",
+            ui_label="Sapiens2 Identity Revision",
+            field_type=FieldType.TEXT,
+            tab="training",
+            section="loss_functions",
+            default_value="267ee98834051d5a25ccef32bddbe9748f701c28",
+            validation_rules=[
+                ValidationRule(
+                    ValidationRuleType.PATTERN,
+                    value=r"^[0-9a-f]{40}$",
+                    message="Use a pinned 40-character lowercase Hugging Face commit SHA.",
+                )
+            ],
+            dependencies=identity_dependency,
+            help_text="Pinned Sapiens2 pretrain 1B Hub commit used in cache fingerprints.",
+            tooltip="Advanced reproducibility override. Branch names such as main are rejected.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.02,
+            documentation="OPTIONS.md#--sapiens2_identity_revision",
+        )
+    )
+    for name, label, field_type, default_value, help_text, order in (
+        (
+            "sapiens2_identity_reference_dir",
+            "Identity Reference Directory",
+            FieldType.TEXT,
+            None,
+            "Shared directory of curated identity reference images.",
+            7.03,
+        ),
+        (
+            "sapiens2_identity_cache_dir",
+            "Identity Target Cache Directory",
+            FieldType.TEXT,
+            None,
+            "Optional root for fingerprinted atomic Sapiens2 reference embeddings.",
+            7.04,
+        ),
+        (
+            "sapiens2_identity_reference_map",
+            "Identity Reference Map",
+            FieldType.TEXT_JSON,
+            None,
+            "Optional JSON object mapping data-backend IDs to separate reference directories.",
+            7.05,
+        ),
+        (
+            "sapiens2_identity_cache_map",
+            "Identity Cache Map",
+            FieldType.TEXT_JSON,
+            None,
+            "Optional JSON object mapping data-backend IDs to separate target-cache roots.",
+            7.06,
+        ),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=field_type,
+                tab="training",
+                section="loss_functions",
+                default_value=default_value,
+                allow_empty=True,
+                dependencies=identity_dependency,
+                help_text=help_text,
+                tooltip="Paths remain local configuration and are not included in the maintained public preset.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation=f"OPTIONS.md#--{name}",
+            )
+        )
+    for name, label, default_value, minimum, help_text, order in (
+        ("sapiens2_identity_weight", "Identity Anchor Weight", 0.05, 0.0, "Identity loss multiplier.", 7.07),
+        ("sapiens2_identity_start_step", "Identity Start Step", 0, 0, "First eligible optimizer step.", 7.08),
+        ("sapiens2_identity_end_step", "Identity End Step", 0, 0, "Last eligible step; zero means no limit.", 7.09),
+        ("sapiens2_identity_every_n_steps", "Identity Cadence", 10, 1, "Run every N optimizer steps.", 7.10),
+        (
+            "sapiens2_identity_ramp_start_step",
+            "Identity Ramp Start",
+            0,
+            0,
+            "Optimizer step where weight ramping begins.",
+            7.11,
+        ),
+        ("sapiens2_identity_ramp_steps", "Identity Ramp Length", 0, 0, "Steps used to reach full weight.", 7.12),
+        (
+            "sapiens2_identity_max_reference_images",
+            "Maximum Identity References",
+            64,
+            1,
+            "Deterministic upper bound on reference images per identity.",
+            7.13,
+        ),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.NUMBER,
+                tab="training",
+                section="loss_functions",
+                default_value=default_value,
+                validation_rules=[
+                    ValidationRule(ValidationRuleType.MIN, value=minimum, message=f"Must be at least {minimum}")
+                ],
+                dependencies=identity_dependency,
+                help_text=help_text,
+                tooltip="The maintained Krea preset uses weight 0.05 and a 10-step cadence.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation=f"OPTIONS.md#--{name}",
+            )
+        )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_similarity_mode",
+            arg_name="--sapiens2_identity_similarity_mode",
+            ui_label="Identity Similarity Mode",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="nearest",
+            choices=[
+                {"value": "nearest", "label": "Nearest Reference"},
+                {"value": "centroid", "label": "Reference Centroid"},
+            ],
+            dependencies=identity_dependency,
+            help_text="Compare each prediction to its nearest reference or the normalized reference centroid.",
+            tooltip="Nearest preserves distinct views; centroid supplies a smoother aggregate target.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.14,
+            documentation="OPTIONS.md#--sapiens2_identity_similarity_mode",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_decode_mode",
+            arg_name="--sapiens2_identity_decode_mode",
+            ui_label="Identity Decode Mode",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="tae",
+            choices=[
+                {"value": "tae", "label": "Tiny Autoencoder (Faster)"},
+                {"value": "vae", "label": "Training VAE (Higher Fidelity)"},
+            ],
+            dependencies=identity_dependency,
+            help_text="Differentiable decoder used to turn predicted clean latents into RGB images.",
+            tooltip="TAE is the maintained Krea preset default; VAE costs more memory and compute.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.15,
+            documentation="OPTIONS.md#--sapiens2_identity_decode_mode",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_keep_loaded",
+            arg_name="--sapiens2_identity_keep_loaded",
+            ui_label="Keep Sapiens2 Identity Teacher Loaded",
+            field_type=FieldType.CHECKBOX,
+            tab="training",
+            section="loss_functions",
+            default_value=False,
+            dependencies=identity_dependency,
+            help_text="Keep the frozen 1B teacher on the accelerator between scheduled identity steps.",
+            tooltip="Faster when VRAM permits; disabled in the maintained 16 GB Krea preset.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.16,
+            documentation="OPTIONS.md#--sapiens2_identity_keep_loaded",
+        )
+    )
+
     registry._add_field(
         ConfigField(
             name="crepa_enabled",

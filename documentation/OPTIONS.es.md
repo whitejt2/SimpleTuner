@@ -1354,6 +1354,89 @@ Consulta la guía [DATALOADER.md](DATALOADER.md#automatic-dataset-oversubscripti
 
 ---
 
+## Anclaje de identidad Sapiens2 1B
+
+Esta pérdida auxiliar experimental decodifica la imagen limpia predicha cada diez pasos del optimizador y compara las
+características congeladas de `facebook/sapiens2-pretrain-1b` con referencias seleccionadas. Está desactivada de forma
+global; el preset mantenido de Krea usa similitud con la referencia más cercana, decodificación TAE, peso `0.05` y
+`keep_loaded=false`.
+
+La descarga fijada ocupa aproximadamente 5,82 GB y usa `--cache_dir`. Las representaciones de referencia se guardan por
+defecto en `~/.cache/simpletuner/sapiens2_identity`, con permisos `0600` y escritura atómica. El preprocesamiento oficial
+es bilineal a 1024×768 con media/desviación ImageNet. La precomprobación ocurre antes del bucle de optimización y detiene
+el entrenamiento ante referencias ausentes, mapas inválidos, cachés corruptas/obsoletas, revisiones no fijadas o modelos
+que no sean 1B. Las métricas `sapiens2_identity/` incluyen pérdida, peso, paso, tiempos, aciertos de caché y VRAM.
+
+### `--sapiens2_identity_anchor_enabled`
+
+Activa el anclaje; valor predeterminado `false`. Requiere referencias compartidas o por backend.
+
+### `--sapiens2_identity_repo`
+
+Repositorio exacto; solo se admite `facebook/sapiens2-pretrain-1b`.
+
+### `--sapiens2_identity_revision`
+
+SHA fijado de 40 caracteres; predeterminado `267ee98834051d5a25ccef32bddbe9748f701c28`.
+
+### `--sapiens2_identity_reference_dir`
+
+Directorio compartido de imágenes de referencia seleccionadas.
+
+### `--sapiens2_identity_cache_dir`
+
+Raíz opcional para representaciones atómicas; se omite del preset público.
+
+### `--sapiens2_identity_reference_map`
+
+Objeto JSON opcional que asigna IDs de backend a directorios de referencia.
+
+### `--sapiens2_identity_cache_map`
+
+Objeto JSON opcional que asigna los mismos IDs a raíces de caché.
+
+### `--sapiens2_identity_weight`
+
+Multiplicador no negativo; predeterminado `0.05`.
+
+### `--sapiens2_identity_start_step`
+
+Primer paso elegible; predeterminado `0`.
+
+### `--sapiens2_identity_end_step`
+
+Último paso elegible; `0` significa sin límite.
+
+### `--sapiens2_identity_every_n_steps`
+
+Cadencia positiva en pasos del optimizador; predeterminada `10` y no cuenta micropasos de acumulación.
+
+### `--sapiens2_identity_ramp_start_step`
+
+Inicio de la rampa lineal de peso; predeterminado `0`.
+
+### `--sapiens2_identity_ramp_steps`
+
+Duración de la rampa; `0` la desactiva.
+
+### `--sapiens2_identity_similarity_mode`
+
+`nearest` (predeterminado) o `centroid`.
+
+### `--sapiens2_identity_decode_mode`
+
+`tae` (predeterminado, diferenciable y más rápido) o `vae` (mayor coste).
+
+### `--sapiens2_identity_keep_loaded`
+
+Mantiene el profesor 1B en el acelerador; predeterminado `false`, con descarga después del backward auxiliar.
+
+### `--sapiens2_identity_max_reference_images`
+
+Límite positivo y ordenado por identidad; predeterminado `64`.
+
+---
+
 ## 🎯 CREPA (Cross-frame Representation Alignment)
 
 CREPA es una técnica de regularización para fine-tuning de modelos de difusión de video que mejora la consistencia temporal al alinear estados ocultos con características visuales preentrenadas de fotogramas adyacentes. Basado en el paper ["Cross-Frame Representation Alignment for Fine-Tuning Video Diffusion Models"](https://arxiv.org/abs/2506.09229).

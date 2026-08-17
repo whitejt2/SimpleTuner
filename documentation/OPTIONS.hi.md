@@ -1352,6 +1352,88 @@ Multi‑GPU training के लिए dataset sizing पर अधिक वि�
 
 ---
 
+## Sapiens2 1B identity anchoring
+
+यह experimental auxiliary loss हर 10 optimizer steps पर predicted clean image decode करके frozen
+`facebook/sapiens2-pretrain-1b` features को चुनी हुई reference images से मिलाता है। यह globally disabled है; maintained
+Krea preset nearest-reference, TAE decode, weight `0.05`, और `keep_loaded=false` उपयोग करता है।
+
+Pinned model download लगभग 5.82 GB है और `--cache_dir` में जाता है। Reference embeddings का default स्थान
+`~/.cache/simpletuner/sapiens2_identity` है, `0600` permissions और atomic writes के साथ। Official preprocessing
+1024×768 bilinear resize तथा ImageNet mean/std उपयोग करता है। Optimizer loop से पहले preflight missing references,
+invalid maps, corrupt/stale cache, unpinned revision या non-1B model मिलने पर training रोक देता है।
+`sapiens2_identity/` metrics में loss, weight, step, timings, cache hit rate और VRAM शामिल हैं।
+
+### `--sapiens2_identity_anchor_enabled`
+
+Anchor सक्षम करें; default `false`। Shared या per-backend references आवश्यक हैं।
+
+### `--sapiens2_identity_repo`
+
+Exact repository; केवल `facebook/sapiens2-pretrain-1b` समर्थित है।
+
+### `--sapiens2_identity_revision`
+
+40-character pinned SHA; default `267ee98834051d5a25ccef32bddbe9748f701c28`।
+
+### `--sapiens2_identity_reference_dir`
+
+चुनी हुई reference images की shared directory।
+
+### `--sapiens2_identity_cache_dir`
+
+Atomic reference embeddings की optional root; public preset में नहीं रखी जाती।
+
+### `--sapiens2_identity_reference_map`
+
+Backend IDs को reference directories से जोड़ने वाला optional JSON object।
+
+### `--sapiens2_identity_cache_map`
+
+उन्हीं IDs को cache roots से जोड़ने वाला optional JSON object।
+
+### `--sapiens2_identity_weight`
+
+Non-negative loss multiplier; default `0.05`।
+
+### `--sapiens2_identity_start_step`
+
+पहला eligible step; default `0`।
+
+### `--sapiens2_identity_end_step`
+
+अंतिम eligible step; `0` का अर्थ कोई upper limit नहीं।
+
+### `--sapiens2_identity_every_n_steps`
+
+Positive optimizer-step cadence; default `10`; gradient-accumulation microsteps नहीं गिने जाते।
+
+### `--sapiens2_identity_ramp_start_step`
+
+Linear weight ramp का आरंभ; default `0`।
+
+### `--sapiens2_identity_ramp_steps`
+
+Ramp की लंबाई; `0` इसे बंद करता है।
+
+### `--sapiens2_identity_similarity_mode`
+
+`nearest` (default) या `centroid`।
+
+### `--sapiens2_identity_decode_mode`
+
+`tae` (default, differentiable और तेज़) या `vae` (अधिक महँगा)।
+
+### `--sapiens2_identity_keep_loaded`
+
+1B teacher को accelerator पर रखें; default `false`, auxiliary backward के बाद offload होता है।
+
+### `--sapiens2_identity_max_reference_images`
+
+प्रति identity sorted reference limit; default `64`।
+
+---
+
 ## 🎯 CREPA (Cross-frame Representation Alignment)
 
 CREPA एक regularization तकनीक है जो video diffusion models की fine‑tuning में temporal consistency सुधारती है, adjacent frames से pretrained visual features के साथ hidden states align करके। यह पेपर ["Cross-Frame Representation Alignment for Fine-Tuning Video Diffusion Models"](https://arxiv.org/abs/2506.09229) पर आधारित है।
