@@ -1417,8 +1417,9 @@ CREPA एक regularization तकनीक है जो video diffusion models
 
 - **What**: feature extraction के लिए कौन‑सा pretrained encoder उपयोग हो।
 - **Why**: पेपर DINOv2‑g (ViT‑Giant) उपयोग करता है। छोटे DINO variants कम memory लेते हैं, जबकि Qwen-VL teacher अधिक मजबूत semantic visual features दे सकते हैं।
+- **Canonical field**: `--crepa_encoder`; `--crepa_model` compatibility alias के रूप में उसी setting पर map होता है।
 - **Default**: `dinov2_vitg14`
-- **Choices**: `dinov2_vitg14`, `dinov2_vitb14`, `dinov2_vits14`, `qwen3-vl-4b`, `qwen2.5-vl-7b`, या Hugging Face Qwen-VL model id।
+- **Choices**: DINOv2 identifiers, supported Qwen-VL identifiers, या provider URI। Krea 2 के साथ [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) के लिए `radio:c-radio_v4-h:adaptor=siglip2-g` उपयोग करें।
 
 ### `--crepa_encoder_frames_batch_size`
 

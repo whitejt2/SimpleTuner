@@ -180,6 +180,33 @@ Para U-REPA, usa el prefijo `urepa_`:
 - **Picos de VRAM**: Prueba un codificador más pequeño (`dinov2_vits14` + tamaño de imagen `224`) o habilita `use_tae` para decodificación.
 - **Peso de variedad muy alto** (U-REPA): Si el entrenamiento se vuelve inestable, reduce `urepa_manifold_weight` de 3.0 a 1.0.
 
+## Krea 2 con NVIDIA C-RADIOv4-H
+
+Krea 2 es un DiT: usa CREPA y mantén U-REPA desactivado. La validación de Krea trata `urepa_enabled=true` como error en vez de ignorarlo silenciosamente. Selecciona el maestro congelado [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) y su adaptador visual `siglip2-g` así:
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+El proveedor fija la revisión del modelo y usa la caché normal de Hugging Face (`HF_HOME` controla su ubicación). El modelo base y el checkpoint oficial del adaptador se reutilizan tras la primera descarga. El acceso al repositorio, la red, Transformers incompatible, un adaptador ausente o la falta de memoria son errores fatales; C-RADIO habilitado nunca vuelve silenciosamente a DINO.
+
+El maestro congelado y las activaciones de frames decodificados aumentan el uso de VRAM/memoria GPU. El valor exacto depende de resolución, lote de frames, cuantización y modelo entrenado; comienza con la entrada nativa `512` y reduce `crepa_encoder_frames_batch_size` si hace falta. La precisión del modelo base no cambia.
+
+El preset público versionado es `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json`. Mézclalo en una configuración Krea privada existente:
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+El mezclador cambia solo claves experimentales versionadas, elimina el duplicado legado `crepa_model`, crea un backup adyacente con marca de tiempo, sustituye el archivo de forma atómica y nunca imprime valores privados.
+
 ## Referencias
 
 - [Artículo REPA](https://github.com/sihyun-yu/REPA) - Alineamiento de Representación para Generación

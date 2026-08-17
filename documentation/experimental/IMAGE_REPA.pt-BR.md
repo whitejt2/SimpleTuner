@@ -180,6 +180,33 @@ Para U-REPA, use o prefixo `urepa_`:
 - **Picos de VRAM**: Tente um codificador menor (`dinov2_vits14` + tamanho de imagem `224`) ou habilite `use_tae` para decodificação.
 - **Peso de variedade muito alto** (U-REPA): Se o treinamento ficar instável, reduza `urepa_manifold_weight` de 3.0 para 1.0.
 
+## Krea 2 com NVIDIA C-RADIOv4-H
+
+Krea 2 e um DiT: use CREPA e mantenha U-REPA desativado. A validacao Krea trata `urepa_enabled=true` como erro em vez de ignorar silenciosamente. Selecione o professor congelado [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) e seu adaptador visual `siglip2-g` assim:
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+O provedor fixa a revisao do modelo e usa o cache normal do Hugging Face (`HF_HOME` controla o local). O modelo base e o checkpoint oficial do adaptador sao reutilizados depois do primeiro download. Acesso ao repositorio, rede, Transformers incompativel, adaptador ausente ou falta de memoria sao erros fatais; C-RADIO habilitado nunca volta silenciosamente para DINO.
+
+O professor congelado e as ativacoes de frames decodificados aumentam o uso de VRAM/memoria GPU. O valor exato depende da resolucao, lote de frames, quantizacao e modelo treinado; comece com a entrada nativa `512` e reduza `crepa_encoder_frames_batch_size` se necessario. A precisao do modelo base nao e alterada.
+
+O preset publico versionado e `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json`. Mescle-o em uma configuracao Krea privada existente:
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+O mesclador altera apenas chaves experimentais versionadas, remove o duplicado legado `crepa_model`, cria backup adjacente com timestamp, substitui o arquivo atomicamente e nunca imprime valores privados.
+
 ## Referências
 
 - [Artigo REPA](https://github.com/sihyun-yu/REPA) - Alinhamento de Representação para Geração

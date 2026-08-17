@@ -180,6 +180,33 @@ U-REPA के लिए, `urepa_` प्रीफिक्स का उपय�
 - **VRAM स्पाइक्स**: छोटा एनकोडर ट्राई करें (`dinov2_vits14` + इमेज साइज़ `224`) या डिकोडिंग के लिए `use_tae` इनेबल करें।
 - **मैनिफोल्ड वेट बहुत हाई** (U-REPA): अगर ट्रेनिंग अनस्टेबल हो जाती है, `urepa_manifold_weight` को 3.0 से 1.0 तक कम करें।
 
+## Krea 2 के साथ NVIDIA C-RADIOv4-H
+
+Krea 2 एक DiT है, इसलिए CREPA उपयोग करें और U-REPA बंद रखें। Krea validation `urepa_enabled=true` को चुपचाप अनदेखा करने के बजाय error मानता है। Frozen [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) teacher और उसके `siglip2-g` visual adaptor को ऐसे चुनें:
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+Provider model revision pin करता है और सामान्य Hugging Face cache उपयोग करता है (`HF_HOME` उसका स्थान नियंत्रित करता है)। पहली download के बाद base model और official adaptor checkpoint दोबारा उपयोग होते हैं। Repository access, network, incompatible Transformers, missing adaptor या out-of-memory fatal errors हैं; enabled C-RADIO कभी चुपचाप DINO पर fallback नहीं करता।
+
+Frozen teacher और decoded-frame activations से VRAM/GPU memory बढ़ती है। वास्तविक उपयोग resolution, frame batch, quantization और trainable model पर निर्भर है; native `512` input से शुरू करें और जरूरत पर `crepa_encoder_frames_batch_size` कम करें। Base-model precision नहीं बदलती।
+
+Versioned public preset `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json` है। इसे मौजूदा private Krea config में merge करें:
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+Merger केवल versioned experimental keys बदलता है, legacy duplicate `crepa_model` हटाता है, timestamped adjacent backup बनाता है, active file को atomically replace करता है और private values print नहीं करता।
+
 ## रेफरेंसेस
 
 - [REPA पेपर](https://github.com/sihyun-yu/REPA) - जेनरेशन के लिए रिप्रेज़ेंटेशन अलाइनमेंट

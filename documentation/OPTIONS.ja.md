@@ -1420,8 +1420,9 @@ CREPA は動画拡散モデルのファインチューニング向け正則化�
 
 - **内容**: 特徴抽出に使う事前学習済みエンコーダ。
 - **理由**: 論文では DINOv2-g（ViT-Giant）を使用。小型 DINO はメモリ消費が少なく、Qwen-VL 教師はより強い意味的な視覚特徴を提供できます。
+- **正規フィールド**: `--crepa_encoder`。`--crepa_model` は互換エイリアスとして同じ設定にマップされます。
 - **既定**: `dinov2_vitg14`
-- **選択肢**: `dinov2_vitg14`, `dinov2_vitb14`, `dinov2_vits14`, `qwen3-vl-4b`, `qwen2.5-vl-7b`、または Hugging Face の Qwen-VL モデル ID。
+- **選択肢**: DINOv2 ID、対応する Qwen-VL ID、またはプロバイダー URI。Krea 2 と [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) には `radio:c-radio_v4-h:adaptor=siglip2-g` を使用します。
 
 ### `--crepa_encoder_frames_batch_size`
 

@@ -180,6 +180,33 @@ For U-REPA, use the `urepa_` prefix:
 - **VRAM spikes**: Try a smaller encoder (`dinov2_vits14` + image size `224`) or enable `use_tae` for decoding.
 - **Manifold weight too high** (U-REPA): If training becomes unstable, reduce `urepa_manifold_weight` from 3.0 to 1.0.
 
+## Krea 2 with NVIDIA C-RADIOv4-H
+
+Krea 2 is a DiT, so use CREPA and keep U-REPA disabled. Krea validation treats `urepa_enabled=true` as an error instead of silently ignoring it. Select the frozen [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) teacher and its `siglip2-g` visual adaptor with:
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+The provider pins the model revision and uses the normal Hugging Face cache (`HF_HOME` controls its location). The base model and official adaptor checkpoint are reused after the first download. Repository access, network, incompatible Transformers, missing adaptor, and out-of-memory errors are fatal: an enabled C-RADIO provider never falls back to DINO.
+
+C-RADIO adds a frozen teacher and decoded-frame activations to VRAM usage. Exact memory depends on resolution, frame batch size, quantization, and the trainable model; start at the provider's native `512` input and reduce `crepa_encoder_frames_batch_size` if necessary. This does not change your base-model precision choice.
+
+The versioned public preset is `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json`. Merge it into an existing private Krea config with:
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+The merger changes only versioned experimental keys, removes the legacy duplicate `crepa_model`, creates a timestamped adjacent backup, atomically replaces the active file, and never prints private values.
+
 ## References
 
 - [REPA paper](https://github.com/sihyun-yu/REPA) - Representation Alignment for Generation

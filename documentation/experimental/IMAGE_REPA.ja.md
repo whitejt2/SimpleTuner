@@ -180,6 +180,33 @@ U-REPAの場合は、`urepa_` プレフィックスを使用します：
 - **VRAMスパイク**：より小さいエンコーダ（`dinov2_vits14` + 画像サイズ `224`）を試すか、デコード用に `use_tae` を有効にしてください。
 - **多様体重みが高すぎる**（U-REPA）：トレーニングが不安定になった場合、`urepa_manifold_weight` を3.0から1.0に下げてください。
 
+## Krea 2 と NVIDIA C-RADIOv4-H
+
+Krea 2 は DiT なので CREPA を使用し、U-REPA は無効のままにします。Krea の検証は `urepa_enabled=true` を黙って無視せずエラーにします。凍結された [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) 教師と `siglip2-g` 視覚アダプターは次のように選択します。
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+プロバイダーはモデルのリビジョンを固定し、通常の Hugging Face キャッシュを使用します（場所は `HF_HOME` で指定）。初回ダウンロード後はベースモデルと公式アダプターチェックポイントを再利用します。リポジトリアクセス、ネットワーク、互換性のない Transformers、アダプター不足、メモリ不足は致命的エラーとなり、C-RADIO から DINO へ暗黙にフォールバックしません。
+
+C-RADIO の凍結教師とデコード済みフレームの活性化により VRAM/GPU メモリ使用量が増えます。実量は解像度、フレームバッチ、量子化、学習モデルに依存します。まずネイティブの `512` 入力を使い、必要なら `crepa_encoder_frames_batch_size` を下げてください。ベースモデルの精度設定は変更されません。
+
+バージョン管理された公開プリセットは `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json` です。既存の非公開 Krea 設定へマージします。
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+マージャーはバージョン管理された実験キーだけを変更し、古い重複 `crepa_model` を削除し、タイムスタンプ付きバックアップを作成してアトミックに置換します。非公開値は出力しません。
+
 ## 参考文献
 
 - [REPA論文](https://github.com/sihyun-yu/REPA) - 生成のための表現アラインメント

@@ -180,6 +180,33 @@ REPA 和 U-REPA 都支持调度以在训练过程中衰减正则化：
 - **显存峰值**：尝试更小的编码器（`dinov2_vits14` + 图像大小 `224`）或启用 `use_tae` 进行解码。
 - **流形权重过高**（U-REPA）：如果训练变得不稳定，将 `urepa_manifold_weight` 从 3.0 降低到 1.0。
 
+## Krea 2 与 NVIDIA C-RADIOv4-H
+
+Krea 2 是 DiT，因此应使用 CREPA 并保持 U-REPA 关闭。Krea 验证会把 `urepa_enabled=true` 视为错误，而不是静默忽略。使用以下配置选择冻结的 [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) 教师及其 `siglip2-g` 视觉适配器：
+
+```json
+{
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_encoder_image_size": 512,
+  "urepa_enabled": false
+}
+```
+
+提供程序固定模型修订版本，并使用标准 Hugging Face 缓存（位置由 `HF_HOME` 控制）。首次下载后会复用基础模型和官方适配器检查点。仓库权限、网络、Transformers 不兼容、适配器缺失或显存不足都会使训练停止；启用的 C-RADIO 绝不会静默回退到 DINO。
+
+C-RADIO 的冻结教师和解码帧激活会增加 VRAM/显存占用。实际用量取决于分辨率、帧批量、量化和训练模型；先使用原生 `512` 输入，必要时降低 `crepa_encoder_frames_batch_size`。这不会更改基础模型精度设置。
+
+版本化公共预设位于 `config/examples/krea2/krea2-peft-cradio-sapiens-v1.json`。合并到现有私有 Krea 配置：
+
+```bash
+.venv/bin/python scripts/merge_krea_experimental_preset.py path/to/active.json \
+  --preset config/examples/krea2/krea2-peft-cradio-sapiens-v1.json
+```
+
+合并器只修改版本化实验字段，删除旧的重复 `crepa_model`，创建带时间戳的相邻备份，以原子方式替换活动文件，并且不会输出私有值。
+
 ## 参考文献
 
 - [REPA 论文](https://github.com/sihyun-yu/REPA) - 生成的表示对齐

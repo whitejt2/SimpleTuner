@@ -1422,8 +1422,9 @@ CREPA 是一种用于视频扩散模型微调的正则化技术，通过将隐�
 
 - **内容**：用于特征提取的预训练编码器。
 - **原因**：论文使用 DINOv2-g（ViT-Giant）。更小的 DINO 变体占用更少内存，而 Qwen-VL 教师可提供更强的语义视觉特征。
+- **规范字段**：`--crepa_encoder`；`--crepa_model` 保留为兼容别名，并映射到同一设置。
 - **默认**：`dinov2_vitg14`
-- **选项**：`dinov2_vitg14`, `dinov2_vitb14`, `dinov2_vits14`, `qwen3-vl-4b`, `qwen2.5-vl-7b`，或 Hugging Face Qwen-VL 模型 ID。
+- **选项**：DINOv2 标识符、受支持的 Qwen-VL 标识符或提供程序 URI。Krea 2 搭配 [NVIDIA C-RADIOv4-H](https://huggingface.co/nvidia/C-RADIOv4-H) 时，请使用 `radio:c-radio_v4-h:adaptor=siglip2-g`。
 
 ### `--crepa_encoder_frames_batch_size`
 
