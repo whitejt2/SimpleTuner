@@ -515,7 +515,10 @@ def _add_argument_from_field(parser: argparse.ArgumentParser, field: ConfigField
     if field.field_type == FieldType.SELECT:
         cli_choices = [str(value) for value in cli_choices]
 
-    if cli_choices and not field.dynamic_choices:
+    # MULTI_SELECT is represented on the CLI as one comma-separated string;
+    # argparse cannot validate that aggregate string against scalar choices.
+    # Config/runtime validation handles its individual members instead.
+    if cli_choices and not field.dynamic_choices and field.field_type != FieldType.MULTI_SELECT:
         kwargs["choices"] = cli_choices
     default = field.default_value
     if field.field_type == FieldType.SELECT and default is not None:

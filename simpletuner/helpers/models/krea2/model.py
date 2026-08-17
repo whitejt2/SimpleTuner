@@ -20,7 +20,11 @@ from simpletuner.helpers.models.krea2.transformer import Krea2Transformer2DModel
 from simpletuner.helpers.models.registry import ModelRegistry
 from simpletuner.helpers.models.tae.types import VideoTAESpec
 from simpletuner.helpers.musubi_block_swap import apply_musubi_pretrained_defaults
-from simpletuner.helpers.training.sapiens2 import Sapiens2AssetSpec
+from simpletuner.helpers.training.sapiens2 import (
+    SAPIENS2_DENSE_1B_ASSETS,
+    Sapiens2AssetSpec,
+    Sapiens2DenseAssetSpec,
+)
 from simpletuner.helpers.training.state_tracker import StateTracker
 from simpletuner.helpers.training.vision_providers import VisionProviderSpec
 
@@ -134,6 +138,86 @@ class Krea2(ImageModelFoundation):
                         suggestion="Use the exact official Sapiens2 pretrain 1B repository and a pinned commit SHA.",
                     )
                 )
+
+        if bool(value("sapiens2_dense_anchor_enabled", False)):
+            if value("sapiens2_model_size", "1b") != "1b":
+                results.append(
+                    ValidationResult(
+                        passed=False,
+                        field="sapiens2_model_size",
+                        message="Sapiens2 dense anchoring supports only the maintained 1B task models.",
+                        level="error",
+                        suggestion="Set Sapiens2 Model Size to 1B.",
+                    )
+                )
+            configured_tasks = value("sapiens2_dense_anchor_tasks", list(SAPIENS2_DENSE_1B_ASSETS))
+            if isinstance(configured_tasks, str):
+                configured_tasks = [item.strip() for item in configured_tasks.split(",") if item.strip()]
+            if not isinstance(configured_tasks, (list, tuple)) or not configured_tasks:
+                results.append(
+                    ValidationResult(
+                        passed=False,
+                        field="sapiens2_dense_anchor_tasks",
+                        message="Dense anchoring requires at least one Sapiens2 task.",
+                        level="error",
+                        suggestion="Enable pose, seg, normal, pointmap, and matting for the maintained preset.",
+                    )
+                )
+                configured_tasks = []
+            elif len(configured_tasks) != len(set(configured_tasks)):
+                results.append(
+                    ValidationResult(
+                        passed=False,
+                        field="sapiens2_dense_anchor_tasks",
+                        message="Dense anchor tasks must be unique.",
+                        level="error",
+                        suggestion="Remove duplicate task names.",
+                    )
+                )
+            for task in configured_tasks:
+                if task not in SAPIENS2_DENSE_1B_ASSETS:
+                    results.append(
+                        ValidationResult(
+                            passed=False,
+                            field="sapiens2_dense_anchor_tasks",
+                            message=f"Unknown Sapiens2 dense task: {task}.",
+                            level="error",
+                            suggestion="Use only pose, seg, normal, pointmap, and matting.",
+                        )
+                    )
+                    continue
+                canonical = SAPIENS2_DENSE_1B_ASSETS[task]
+                try:
+                    Sapiens2DenseAssetSpec(
+                        task=task,
+                        repo_id=value(f"sapiens2_dense_{task}_repo", canonical.repo_id),
+                        revision=value(f"sapiens2_dense_{task}_revision", canonical.revision),
+                    )
+                except ValueError as exc:
+                    field = f"sapiens2_dense_{task}_{'repo' if 'repository' in str(exc) else 'revision'}"
+                    results.append(
+                        ValidationResult(
+                            passed=False,
+                            field=field,
+                            message=str(exc),
+                            level="error",
+                            suggestion=f"Use the exact pinned official Sapiens2 {task} 1B asset.",
+                        )
+                    )
+            for field, message in (
+                ("sapiens2_dense_strict_targets", "Dense anchoring requires strict complete target preflight."),
+                ("sapiens2_dense_predict_x0", "Dense anchoring requires decoded predicted-x0 supervision."),
+            ):
+                if not bool(value(field, True)):
+                    results.append(
+                        ValidationResult(
+                            passed=False,
+                            field=field,
+                            message=message,
+                            level="error",
+                            suggestion="Enable this maintained safety and fidelity setting.",
+                        )
+                    )
 
         return results
 

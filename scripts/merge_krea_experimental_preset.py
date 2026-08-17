@@ -19,6 +19,14 @@ from typing import Mapping, Sequence
 CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
 SAPIENS2_IDENTITY_REPO = "facebook/sapiens2-pretrain-1b"
 SAPIENS2_IDENTITY_REVISION = "267ee98834051d5a25ccef32bddbe9748f701c28"
+SAPIENS2_DENSE_TASKS = ("pose", "seg", "normal", "pointmap", "matting")
+SAPIENS2_DENSE_ASSETS = {
+    "pose": ("facebook/sapiens2-pose-1b", "f5fed8b97b99698d5eea1d14ff0855d0b4c3f000"),
+    "seg": ("facebook/sapiens2-seg-1b", "60cf0b3584d68dccca9adb3b59677b72a5611378"),
+    "normal": ("facebook/sapiens2-normal-1b", "3480505c6690732dfdc91e7078213dba14844ab3"),
+    "pointmap": ("facebook/sapiens2-pointmap-1b", "54215eb82a4d9cbeabdc5c2c2e1b09086212e6f1"),
+    "matting": ("facebook/sapiens2-matting-1b", "88b79074a58a0e2bb5befc00a237488c43cd94da"),
+}
 VERSIONED_PRESET = {
     "model_family": "krea2",
     "crepa_enabled": True,
@@ -44,6 +52,27 @@ VERSIONED_PRESET = {
     "sapiens2_identity_decode_mode": "tae",
     "sapiens2_identity_keep_loaded": False,
     "sapiens2_identity_max_reference_images": 64,
+    "sapiens2_model_size": "1b",
+    "sapiens2_dense_anchor_enabled": True,
+    "sapiens2_dense_anchor_tasks": list(SAPIENS2_DENSE_TASKS),
+    "sapiens2_dense_anchor_weight": 0.02,
+    "sapiens2_dense_pose_weight": 0.5,
+    "sapiens2_dense_seg_weight": 1.0,
+    "sapiens2_dense_normal_weight": 1.0,
+    "sapiens2_dense_pointmap_weight": 0.25,
+    "sapiens2_dense_matting_weight": 0.25,
+    "sapiens2_dense_start_step": 0,
+    "sapiens2_dense_end_step": 0,
+    "sapiens2_dense_every_n_steps": 8,
+    "sapiens2_dense_strict_targets": True,
+    "sapiens2_dense_predict_x0": True,
+    "sapiens2_dense_decode_mode": "tae",
+    "sapiens2_dense_keep_loaded": False,
+    **{
+        f"sapiens2_dense_{task}_{field}": SAPIENS2_DENSE_ASSETS[task][index]
+        for task in SAPIENS2_DENSE_TASKS
+        for index, field in enumerate(("repo", "revision"))
+    },
 }
 EXPERIMENTAL_KEYS = tuple(key for key in VERSIONED_PRESET if key != "model_family")
 LEGACY_KEYS_TO_REMOVE = ("crepa_model",)
@@ -94,6 +123,10 @@ def _validate_preset(preset: Mapping) -> dict:
         raise ValueError("The Krea 2 experimental preset must enable Sapiens2 identity anchoring.")
     if preset["sapiens2_identity_repo"] != SAPIENS2_IDENTITY_REPO:
         raise ValueError(f"The experimental preset must use {SAPIENS2_IDENTITY_REPO}.")
+    if preset["sapiens2_model_size"] != "1b":
+        raise ValueError("The experimental preset must use Sapiens2 1B assets.")
+    if preset["sapiens2_dense_anchor_tasks"] != list(SAPIENS2_DENSE_TASKS):
+        raise ValueError("The experimental preset must enable all five dense tasks in canonical order.")
     if any(type(preset[key]) is not type(expected) or preset[key] != expected for key, expected in VERSIONED_PRESET.items()):
         raise ValueError("The preset does not match this release's versioned values.")
     return dict(preset)

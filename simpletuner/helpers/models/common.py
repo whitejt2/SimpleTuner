@@ -56,6 +56,14 @@ from simpletuner.helpers.training.identity_anchor import (
     IdentityAnchorRegularizer,
     IdentityReferencePreflight,
 )
+from simpletuner.helpers.training.dense_anchors import (
+    DenseAnchorConfig,
+    DenseAnchorRegularizer,
+    DenseTargetPreflight,
+    DenseTargetRequestBuilder,
+    Sapiens2AnchorCoordinator,
+    Sapiens2DenseTeacherManager,
+)
 from simpletuner.helpers.training.layersync import LayerSyncRegularizer
 from simpletuner.helpers.training.lora_format import (
     PEFTLoRAFormat,
@@ -6414,6 +6422,8 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self._init_crepa_regularizer()
         self._init_urepa_regularizer()
         self._init_identity_anchor_regularizer()
+        self._init_dense_anchor_regularizer()
+        self._init_sapiens2_anchor_coordinator()
 
     def _identity_heartbeat(self, event: Mapping[str, Any]) -> None:
         logger.info(
@@ -6422,6 +6432,17 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             float(event.get("elapsed_seconds", 0.0)),
             event.get("current", "-"),
             event.get("total", "-"),
+        )
+
+    def _dense_heartbeat(self, event: Mapping[str, Any]) -> None:
+        logger.info(
+            "Sapiens2 dense preflight: task=%s current=%s total=%s rate=%.2f/s eta=%.1fs cache_hit_rate=%.3f",
+            event.get("task", "unknown"),
+            event.get("current", "-"),
+            event.get("total", "-"),
+            float(event.get("rate", 0.0)),
+            float(event.get("eta_seconds", 0.0)),
+            float(event.get("cache_hit_rate", 0.0)),
         )
 
     def _close_identity_anchor_regularizer(self) -> None:
@@ -6488,6 +6509,53 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             similarity_mode=identity_config.similarity_mode,
             keep_loaded=identity_config.keep_loaded,
         )
+
+    def _init_dense_anchor_regularizer(self) -> None:
+        from simpletuner.helpers.training.auxiliary_cache import AtomicTensorCache
+
+        self._close_dense_anchor_regularizer()
+        dense_config = DenseAnchorConfig.from_config(self.config)
+        if not dense_config.enabled:
+            return
+        configured_hf_cache = getattr(self.config, "cache_dir", None)
+        manager = Sapiens2DenseTeacherManager(
+            cache_dir=configured_hf_cache or "~/.cache/huggingface/hub",
+        )
+        self._dense_teacher_manager = manager
+        try:
+            requests = DenseTargetRequestBuilder().build()
+            target_set = DenseTargetPreflight(
+                cache=AtomicTensorCache(dense_config.resolved_cache_dir()),
+                teacher_manager=manager,
+                tasks=dense_config.tasks,
+                accelerator=self.accelerator,
+                asset_specs=dense_config.asset_specs,
+                heartbeat_callback=self._dense_heartbeat,
+                local_files_only=dense_config.local_files_only,
+            ).prepare(requests)
+            self._dense_target_set = target_set
+            self.dense_anchor_regularizer = DenseAnchorRegularizer(
+                teacher_manager=manager,
+                tasks=dense_config.tasks,
+                task_weights={task.value: value for task, value in dense_config.task_weights.items()},
+                weight=dense_config.weight,
+                every_n_steps=dense_config.every_n_steps,
+                start_step=dense_config.start_step,
+                end_step=dense_config.end_step,
+                decode_mode=dense_config.decode_mode,
+                keep_loaded=dense_config.keep_loaded,
+                local_files_only=dense_config.local_files_only,
+                asset_specs=dense_config.asset_specs,
+            )
+        except BaseException:
+            self._close_dense_anchor_regularizer()
+            raise
+
+    def _init_sapiens2_anchor_coordinator(self) -> None:
+        identity = getattr(self, "identity_anchor_regularizer", None)
+        dense = getattr(self, "dense_anchor_regularizer", None)
+        coordinator = Sapiens2AnchorCoordinator(identity_regularizer=identity, dense_regularizer=dense)
+        self.sapiens2_anchor_coordinator = coordinator if coordinator.enabled else None
 
     def _init_crepa_regularizer(self):
         self._close_crepa_regularizer()

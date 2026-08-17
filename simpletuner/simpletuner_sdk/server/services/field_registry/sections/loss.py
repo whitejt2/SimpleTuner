@@ -2,6 +2,10 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from simpletuner.helpers.models.registry import ModelRegistry
+from simpletuner.helpers.training.sapiens2 import (
+    SAPIENS2_DENSE_1B_REPOSITORIES,
+    SAPIENS2_DENSE_1B_REVISIONS,
+)
 
 from ..types import ConfigField, FieldDependency, FieldType, ImportanceLevel, ValidationRule, ValidationRuleType
 
@@ -342,6 +346,187 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
             documentation="OPTIONS.md#--sapiens2_identity_keep_loaded",
         )
     )
+
+    dense_dependency = [FieldDependency(field="sapiens2_dense_anchor_enabled", operator="equals", value=True)]
+    dense_tasks = ("pose", "seg", "normal", "pointmap", "matting")
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_model_size",
+            arg_name="--sapiens2_model_size",
+            ui_label="Sapiens2 Model Size",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="1b",
+            choices=[{"value": "1b", "label": "1B (maintained)"}],
+            help_text="Shared maintained model size for Sapiens2 identity and dense anchors.",
+            tooltip="This fork deliberately supports only the official 1B Sapiens2 assets.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.20,
+            documentation="OPTIONS.md#--sapiens2_model_size",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_anchor_enabled",
+            arg_name="--sapiens2_dense_anchor_enabled",
+            ui_label="Enable Sapiens2 Dense Anchors",
+            field_type=FieldType.CHECKBOX,
+            tab="training",
+            section="loss_functions",
+            default_value=False,
+            help_text="Rotate decoded-x0 supervision across five frozen Sapiens2 1B dense teachers.",
+            tooltip="Targets are prepared before training and one task runs every eight completed optimizer steps.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.21,
+            documentation="OPTIONS.md#--sapiens2_dense_anchor_enabled",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_anchor_tasks",
+            arg_name="--sapiens2_dense_anchor_tasks",
+            ui_label="Dense Anchor Tasks",
+            field_type=FieldType.MULTI_SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value=list(dense_tasks),
+            choices=[{"value": task, "label": task.title()} for task in dense_tasks],
+            dependencies=dense_dependency,
+            help_text="Ordered task rotation. The maintained Krea preset enables all five tasks.",
+            tooltip="Order is deterministic and checkpointed: pose, segmentation, normal, pointmap, matting.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.22,
+            documentation="OPTIONS.md#--sapiens2_dense_anchor_tasks",
+        )
+    )
+
+    for name, label, default_value, minimum, help_text, order in (
+        ("sapiens2_dense_anchor_weight", "Dense Anchor Weight", 0.02, 0.0, "Shared dense loss multiplier.", 7.23),
+        ("sapiens2_dense_pose_weight", "Pose Task Weight", 0.5, 0.0, "Pose heatmap loss multiplier.", 7.24),
+        ("sapiens2_dense_seg_weight", "Segmentation Task Weight", 1.0, 0.0, "Segmentation loss multiplier.", 7.25),
+        ("sapiens2_dense_normal_weight", "Normal Task Weight", 1.0, 0.0, "Surface-normal loss multiplier.", 7.26),
+        ("sapiens2_dense_pointmap_weight", "Pointmap Task Weight", 0.25, 0.0, "Pointmap loss multiplier.", 7.27),
+        ("sapiens2_dense_matting_weight", "Matting Task Weight", 0.25, 0.0, "Matting-alpha loss multiplier.", 7.28),
+        ("sapiens2_dense_start_step", "Dense Start Step", 0, 0, "First eligible optimizer step.", 7.29),
+        ("sapiens2_dense_end_step", "Dense End Step", 0, 0, "Last eligible step; zero means no limit.", 7.30),
+        ("sapiens2_dense_every_n_steps", "Dense Cadence", 8, 1, "Run one rotating task every N optimizer steps.", 7.31),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.NUMBER,
+                tab="training",
+                section="loss_functions",
+                default_value=default_value,
+                validation_rules=[ValidationRule(ValidationRuleType.MIN, value=minimum, message=f"Must be at least {minimum}")],
+                dependencies=dense_dependency,
+                help_text=help_text,
+                tooltip="Maintained defaults are tuned for the Krea2 PEFT preset.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation=f"OPTIONS.md#--{name}",
+            )
+        )
+
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_target_cache_dir",
+            arg_name="--sapiens2_dense_target_cache_dir",
+            ui_label="Dense Target Cache Directory",
+            field_type=FieldType.TEXT,
+            tab="training",
+            section="loss_functions",
+            default_value=None,
+            allow_empty=True,
+            dependencies=dense_dependency,
+            help_text="Optional root for fingerprinted atomic dense-target tensors.",
+            tooltip="Kept out of the public preset so local and HPC-private cache paths remain private.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.32,
+            documentation="OPTIONS.md#--sapiens2_dense_target_cache_dir",
+        )
+    )
+    for name, label, default_value, help_text, order in (
+        ("sapiens2_dense_strict_targets", "Require Complete Dense Targets", True, "Fail preflight unless every selected sample has every enabled task target.", 7.33),
+        ("sapiens2_dense_predict_x0", "Use Predicted Clean Image", True, "Apply dense teachers to differentiably decoded predicted x0.", 7.34),
+        ("sapiens2_dense_keep_loaded", "Keep Dense Teacher Loaded", False, "Keep the active 1B dense teacher resident after its scheduled step.", 7.36),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.CHECKBOX,
+                tab="training",
+                section="loss_functions",
+                default_value=default_value,
+                dependencies=dense_dependency,
+                help_text=help_text,
+                tooltip="The maintained 16 GB Krea preset keeps strict decoded-x0 behavior and unloads teachers.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
+                documentation=f"OPTIONS.md#--{name}",
+            )
+        )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_decode_mode",
+            arg_name="--sapiens2_dense_decode_mode",
+            ui_label="Dense Decode Mode",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="tae",
+            choices=[{"value": "tae", "label": "Tiny Autoencoder"}, {"value": "vae", "label": "Training VAE"}],
+            dependencies=dense_dependency,
+            help_text="Differentiable decoder used to reconstruct predicted clean images.",
+            tooltip="TAE is the maintained 16 GB default; VAE uses more memory.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.35,
+            documentation="OPTIONS.md#--sapiens2_dense_decode_mode",
+        )
+    )
+
+    for offset, task in enumerate(dense_tasks):
+        registry._add_field(
+            ConfigField(
+                name=f"sapiens2_dense_{task}_repo",
+                arg_name=f"--sapiens2_dense_{task}_repo",
+                ui_label=f"{task.title()} 1B Repository",
+                field_type=FieldType.TEXT,
+                tab="training",
+                section="loss_functions",
+                default_value=SAPIENS2_DENSE_1B_REPOSITORIES[task],
+                validation_rules=[ValidationRule(ValidationRuleType.PATTERN, value=rf"^facebook/sapiens2-{task}-1b$", message=f"{task.title()} anchoring requires the official Sapiens2 1B task repository.")],
+                dependencies=dense_dependency,
+                help_text=f"Pinned official Sapiens2 {task} 1B teacher repository.",
+                tooltip="Advanced reproducibility override; non-1B checkpoints are rejected.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=7.40 + offset * 0.02,
+                documentation=f"OPTIONS.md#--sapiens2_dense_{task}_repo",
+            )
+        )
+        registry._add_field(
+            ConfigField(
+                name=f"sapiens2_dense_{task}_revision",
+                arg_name=f"--sapiens2_dense_{task}_revision",
+                ui_label=f"{task.title()} 1B Revision",
+                field_type=FieldType.TEXT,
+                tab="training",
+                section="loss_functions",
+                default_value=SAPIENS2_DENSE_1B_REVISIONS[task],
+                validation_rules=[ValidationRule(ValidationRuleType.PATTERN, value=r"^[0-9a-f]{40}$", message="Use a pinned 40-character lowercase Hugging Face commit SHA.")],
+                dependencies=dense_dependency,
+                help_text=f"Pinned Hub commit for the Sapiens2 {task} 1B teacher.",
+                tooltip="The revision participates in atomic target-cache fingerprints.",
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=7.41 + offset * 0.02,
+                documentation=f"OPTIONS.md#--sapiens2_dense_{task}_revision",
+            )
+        )
 
     registry._add_field(
         ConfigField(

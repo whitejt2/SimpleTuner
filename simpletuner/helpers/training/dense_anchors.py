@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import json
+import os
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -218,6 +220,135 @@ DENSE_TARGET_CACHE_SCHEMA_VERSION = 1
 DENSE_PREPROCESS_VERSION = "transformers-sapiens2-5.15-v1"
 
 
+def _config_value(config: Any, name: str, default=None):
+    if isinstance(config, Mapping):
+        return config.get(name, config.get(f"--{name}", default))
+    return getattr(config, name, default)
+
+
+def _config_bool(config: Any, name: str, default: bool = False) -> bool:
+    value = _config_value(config, name, default)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"{name} must be a boolean value")
+    return bool(value)
+
+
+def _config_tasks(value: Any) -> tuple[DenseTask, ...]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("["):
+            try:
+                value = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("sapiens2_dense_anchor_tasks must be a list or comma-separated task names") from exc
+        else:
+            value = [item.strip() for item in stripped.split(",") if item.strip()]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("sapiens2_dense_anchor_tasks must be a list or comma-separated task names")
+    try:
+        tasks = tuple(DenseTask(item) for item in value)
+    except ValueError as exc:
+        raise ValueError("Sapiens2 dense tasks must use pose, seg, normal, pointmap, or matting") from exc
+    if not tasks or len(tasks) != len(set(tasks)):
+        raise ValueError("Sapiens2 dense tasks must be a non-empty unique sequence")
+    return tasks
+
+
+@dataclass(frozen=True, slots=True)
+class DenseAnchorConfig:
+    """Validated production configuration for rotating Sapiens2 1B dense anchors."""
+
+    enabled: bool = False
+    model_size: str = "1b"
+    tasks: tuple[DenseTask, ...] = DENSE_TASK_ORDER
+    weight: float = 0.02
+    task_weights: Mapping[DenseTask, float] | None = None
+    start_step: int = 0
+    end_step: int = 0
+    every_n_steps: int = SAPIENS2_DENSE_INTERVAL
+    target_cache_dir: str | None = None
+    strict_targets: bool = True
+    predict_x0: bool = True
+    decode_mode: str = "tae"
+    keep_loaded: bool = False
+    local_files_only: bool = False
+    asset_specs: Mapping[DenseTask, Sapiens2DenseAssetSpec] | None = None
+
+    @classmethod
+    def from_config(cls, config: Any) -> "DenseAnchorConfig":
+        enabled = _config_bool(config, "sapiens2_dense_anchor_enabled", False)
+        model_size = str(_config_value(config, "sapiens2_model_size", "1b")).strip().lower()
+        if model_size != "1b":
+            raise ValueError("Sapiens2 dense anchoring supports only the maintained 1B models")
+        tasks = _config_tasks(_config_value(config, "sapiens2_dense_anchor_tasks", [task.value for task in DENSE_TASK_ORDER]))
+        weight = float(_config_value(config, "sapiens2_dense_anchor_weight", 0.02))
+        task_defaults = {
+            DenseTask.POSE: 0.5,
+            DenseTask.SEG: 1.0,
+            DenseTask.NORMAL: 1.0,
+            DenseTask.POINTMAP: 0.25,
+            DenseTask.MATTING: 0.25,
+        }
+        task_weights = {
+            task: float(_config_value(config, f"sapiens2_dense_{task.value}_weight", task_defaults[task]))
+            for task in tasks
+        }
+        start_step = int(_config_value(config, "sapiens2_dense_start_step", 0))
+        end_step = int(_config_value(config, "sapiens2_dense_end_step", 0))
+        every_n_steps = int(_config_value(config, "sapiens2_dense_every_n_steps", SAPIENS2_DENSE_INTERVAL))
+        strict_targets = _config_bool(config, "sapiens2_dense_strict_targets", True)
+        predict_x0 = _config_bool(config, "sapiens2_dense_predict_x0", True)
+        decode_mode = str(_config_value(config, "sapiens2_dense_decode_mode", "tae")).strip().lower()
+        if weight < 0 or any(value < 0 for value in task_weights.values()):
+            raise ValueError("Sapiens2 dense weights must be non-negative")
+        if start_step < 0 or end_step < 0 or (end_step and end_step < start_step):
+            raise ValueError("Sapiens2 dense start/end steps are invalid")
+        if every_n_steps <= 0:
+            raise ValueError("Sapiens2 dense cadence must be positive")
+        if decode_mode not in {"tae", "vae"}:
+            raise ValueError("Sapiens2 dense decode mode must be 'tae' or 'vae'")
+        if enabled and not strict_targets:
+            raise ValueError("enabled Sapiens2 dense anchoring requires strict complete targets")
+        if enabled and not predict_x0:
+            raise ValueError("enabled Sapiens2 dense anchoring requires decoded predicted-x0 supervision")
+        assets = {}
+        for task in tasks:
+            canonical = SAPIENS2_DENSE_1B_ASSETS[task.value]
+            assets[task] = Sapiens2DenseAssetSpec(
+                task=task.value,
+                repo_id=str(_config_value(config, f"sapiens2_dense_{task.value}_repo", canonical.repo_id)).strip(),
+                revision=str(_config_value(config, f"sapiens2_dense_{task.value}_revision", canonical.revision)).strip(),
+            )
+        cache_dir = _config_value(config, "sapiens2_dense_target_cache_dir", None) or None
+        return cls(
+            enabled=enabled,
+            model_size=model_size,
+            tasks=tasks,
+            weight=weight,
+            task_weights=task_weights,
+            start_step=start_step,
+            end_step=end_step,
+            every_n_steps=every_n_steps,
+            target_cache_dir=str(cache_dir) if cache_dir is not None else None,
+            strict_targets=strict_targets,
+            predict_x0=predict_x0,
+            decode_mode=decode_mode,
+            keep_loaded=_config_bool(config, "sapiens2_dense_keep_loaded", False),
+            local_files_only=_config_bool(config, "local_files_only", False),
+            asset_specs=assets,
+        )
+
+    def resolved_cache_dir(self) -> Path:
+        if self.target_cache_dir:
+            return Path(self.target_cache_dir).expanduser()
+        return Path("~/.cache/simpletuner/sapiens2_dense").expanduser()
+
+
 def dense_sample_id(data_backend_id: str, source_identifier: str) -> str:
     """Return a stable lookup ID without exposing the backend name or source path."""
 
@@ -423,9 +554,10 @@ class DenseTargetRequest:
     source_fingerprint: str
     dataset_fingerprint: str
     transform: Mapping
-    image: torch.Tensor
+    image: torch.Tensor | None
     output_size: tuple[int, int]
     target_parameters: Mapping
+    image_loader: Callable[[], torch.Tensor] | None = None
 
     def __post_init__(self) -> None:
         for name in ("sample_id", "source_fingerprint", "dataset_fingerprint"):
@@ -434,15 +566,195 @@ class DenseTargetRequest:
                 raise ValueError(f"{name} must be a non-empty string")
         if not isinstance(self.transform, Mapping) or not isinstance(self.target_parameters, Mapping):
             raise TypeError("dense target transform and target_parameters must be mappings")
-        if not torch.is_tensor(self.image):
-            raise TypeError("dense target source image must be a tensor")
-        if self.image.ndim != 4 or self.image.shape[0] != 1 or self.image.shape[1] != 3:
-            raise ValueError("dense target source image must have shape 1x3xHxW")
+        if self.image is None and not callable(self.image_loader):
+            raise TypeError("dense target source requires an image tensor or lazy image loader")
+        if self.image is not None:
+            self._validate_image(self.image)
         if (
             len(self.output_size) != 2
             or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in self.output_size)
         ):
             raise ValueError("dense target output_size must contain two positive integers")
+
+    @staticmethod
+    def _validate_image(image: torch.Tensor) -> None:
+        if not torch.is_tensor(image):
+            raise TypeError("dense target source image must be a tensor")
+        if image.ndim != 4 or image.shape[0] != 1 or image.shape[1] != 3:
+            raise ValueError("dense target source image must have shape 1x3xHxW")
+        if not torch.isfinite(image).all():
+            raise ValueError("dense target source image contains non-finite pixels")
+
+    def load_image(self) -> torch.Tensor:
+        image = self.image if self.image is not None else self.image_loader()
+        self._validate_image(image)
+        return image
+
+
+class DenseTargetRequestBuilder:
+    """Build privacy-safe lazy requests from the selected image-backend manifests."""
+
+    def __init__(
+        self,
+        *,
+        state_tracker=None,
+        source_fingerprint: Callable[[Mapping, str, Mapping], str] | None = None,
+        image_loader: Callable[[Mapping, str, Mapping], Callable[[], torch.Tensor]] | None = None,
+        path_union: Callable[[str, tuple[str, ...]], tuple[str, ...]] | None = None,
+    ) -> None:
+        if state_tracker is None:
+            from simpletuner.helpers.training.state_tracker import StateTracker
+
+            state_tracker = StateTracker
+        self.state_tracker = state_tracker
+        self.source_fingerprint = source_fingerprint or self._source_fingerprint
+        self.image_loader = image_loader or self._image_loader
+        self.path_union = path_union or self._distributed_path_union
+
+    @staticmethod
+    def _distributed_path_union(backend_id: str, paths: tuple[str, ...]) -> tuple[str, ...]:
+        del backend_id
+        distributed = getattr(torch, "distributed", None)
+        if (
+            distributed is None
+            or not distributed.is_available()
+            or not distributed.is_initialized()
+            or distributed.get_world_size() <= 1
+        ):
+            return paths
+        gathered: list[tuple[str, ...] | None] = [None] * distributed.get_world_size()
+        distributed.all_gather_object(gathered, paths)
+        return tuple(sorted({path for rank_paths in gathered if rank_paths for path in rank_paths}))
+
+    @staticmethod
+    def _selected_paths(backend: Mapping, state_tracker) -> tuple[str, ...]:
+        metadata_backend = backend.get("metadata_backend")
+        buckets = getattr(metadata_backend, "aspect_ratio_bucket_indices", None)
+        selected: list[str] = []
+        if isinstance(buckets, Mapping):
+            for paths in buckets.values():
+                if isinstance(paths, (list, tuple, set)):
+                    selected.extend(str(path) for path in paths)
+        if not selected:
+            discovered = state_tracker.get_image_files(data_backend_id=backend["id"])
+            candidates = discovered.keys() if isinstance(discovered, Mapping) else (discovered or ())
+            selected.extend(str(path) for path in candidates)
+        return tuple(sorted(set(selected)))
+
+    @staticmethod
+    def _metadata(backend: Mapping, filepath: str) -> Mapping:
+        metadata_backend = backend.get("metadata_backend")
+        if metadata_backend is None:
+            raise ValueError("Sapiens2 dense preflight requires a metadata backend")
+        metadata = metadata_backend.get_metadata_by_filepath(filepath)
+        if not isinstance(metadata, Mapping):
+            raise ValueError("Sapiens2 dense preflight requires geometry metadata for every selected sample")
+        required = ("original_size", "intermediary_size", "target_size", "crop_coordinates", "aspect_ratio")
+        if any(name not in metadata for name in required):
+            raise ValueError("Sapiens2 dense preflight sample metadata is missing transformed-image geometry")
+        return metadata
+
+    @staticmethod
+    def _source_fingerprint(backend: Mapping, filepath: str, _metadata: Mapping) -> str:
+        data_backend = backend.get("data_backend")
+        if data_backend is None:
+            raise ValueError("Sapiens2 dense preflight requires an image data backend")
+        raw = data_backend.read(filepath)
+        if hasattr(raw, "getvalue"):
+            raw = raw.getvalue()
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            payload = bytes(raw)
+        elif torch.is_tensor(raw):
+            payload = raw.detach().cpu().contiguous().numpy().tobytes()
+        elif hasattr(raw, "tobytes"):
+            payload = raw.tobytes()
+        else:
+            raise TypeError("image data backend returned an unsupported source payload for fingerprinting")
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _image_loader(backend: Mapping, filepath: str, metadata: Mapping) -> Callable[[], torch.Tensor]:
+        data_backend = backend.get("data_backend")
+        original_size = tuple(int(value) for value in metadata["original_size"])
+        intermediary_size = tuple(int(value) for value in metadata["intermediary_size"])
+        target_size = tuple(int(value) for value in metadata["target_size"])
+        crop_top, crop_left = (int(value) for value in metadata["crop_coordinates"])
+
+        def load() -> torch.Tensor:
+            import numpy as np
+            from PIL import Image
+            from PIL.ImageOps import exif_transpose
+
+            image = data_backend.read_image(filepath)
+            if image is None:
+                raise FileNotFoundError("selected dense-anchor source image could not be read")
+            if not isinstance(image, Image.Image):
+                image = Image.fromarray(np.asarray(image))
+            image = exif_transpose(image).convert("RGB")
+            if tuple(image.size) != original_size:
+                raise ValueError("dense-anchor source dimensions differ from cached training metadata")
+            if tuple(image.size) != intermediary_size:
+                image = image.resize(intermediary_size, Image.Resampling.LANCZOS)
+            target_width, target_height = target_size
+            right = crop_left + target_width
+            bottom = crop_top + target_height
+            if crop_top < 0 or crop_left < 0 or right > image.width or bottom > image.height:
+                raise ValueError("dense-anchor crop metadata exceeds the transformed source image")
+            if tuple(image.size) != target_size or crop_top or crop_left:
+                image = image.crop((crop_left, crop_top, right, bottom))
+            pixels = np.asarray(image, dtype=np.float32) / 255.0
+            return torch.from_numpy(pixels).permute(2, 0, 1).contiguous().unsqueeze(0)
+
+        return load
+
+    @staticmethod
+    def _digest(value: Any) -> str:
+        rendered = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+    def build(self) -> tuple[DenseTargetRequest, ...]:
+        requests = []
+        backends = self.state_tracker.get_data_backends(_type="image", _types=("image",))
+        for backend_id, raw_backend in sorted(backends.items()):
+            if raw_backend.get("dataset_type", "image") != "image":
+                continue
+            backend = dict(raw_backend)
+            backend.setdefault("id", backend_id)
+            paths = self.path_union(backend_id, self._selected_paths(backend, self.state_tracker))
+            dataset_fingerprint = self._digest(
+                {
+                    "backend_config": backend.get("config", {}),
+                    "selected_samples": [hashlib.sha256(path.encode("utf-8")).hexdigest() for path in paths],
+                }
+            )
+            for filepath in paths:
+                metadata = self._metadata(backend, filepath)
+                target_width, target_height = (int(value) for value in metadata["target_size"])
+                geometry = {
+                    "original_size": [int(value) for value in metadata["original_size"]],
+                    "intermediary_size": [int(value) for value in metadata["intermediary_size"]],
+                    "target_size": [target_width, target_height],
+                    "crop_coordinates": [int(value) for value in metadata["crop_coordinates"]],
+                    "aspect_ratio": float(metadata["aspect_ratio"]),
+                    "interpolation": "lanczos",
+                }
+                requests.append(
+                    DenseTargetRequest(
+                        sample_id=dense_sample_id(backend_id, filepath),
+                        source_fingerprint=self.source_fingerprint(backend, filepath, metadata),
+                        dataset_fingerprint=dataset_fingerprint,
+                        transform=geometry,
+                        image=None,
+                        output_size=(target_height, target_width),
+                        target_parameters={"adapter_schema": 1},
+                        image_loader=self.image_loader(backend, filepath, metadata),
+                    )
+                )
+        if not requests:
+            raise ValueError("enabled Sapiens2 dense preflight requires selected image samples")
+        return tuple(requests)
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,6 +865,32 @@ class DenseTargetPreflight:
             torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         )
 
+    def _write_status_marker(self, sample_count: int) -> None:
+        marker = {
+            "schema_version": 1,
+            "sample_count": sample_count,
+            "tasks": {
+                task.value: {
+                    "revision": self.asset_specs[task].revision,
+                    "target_count": sample_count,
+                }
+                for task in self.tasks
+            },
+        }
+        self.cache.root.mkdir(parents=True, exist_ok=True)
+        destination = self.cache.root / ".sapiens2_dense_status.json"
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", encoding="utf-8") as handle:
+                json.dump(marker, handle, sort_keys=True, separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     @staticmethod
     def _stored_target(task: DenseTask, target: torch.Tensor, request: DenseTargetRequest) -> torch.Tensor:
         if not torch.is_tensor(target):
@@ -632,7 +970,7 @@ class DenseTargetPreflight:
                             cached = initial[key.digest]
                             hit = cached is not None
                             if cached is None:
-                                produced = teacher.target(request.image, output_size=request.output_size)
+                                produced = teacher.target(request.load_image(), output_size=request.output_size)
                                 cached = self._stored_target(task, produced, request)
                                 self.cache.write(key, cached)
                             total_hits += int(hit)
@@ -666,6 +1004,9 @@ class DenseTargetPreflight:
                         total_hits += 1
                         progress.advance(hit=True)
 
+        if self._is_main_process():
+            self._write_status_marker(len(requests))
+        self._barrier()
         hit_rate = total_hits / total_targets if total_targets else 1.0
         return DenseTargetSet(
             targets_by_sample=targets,
@@ -706,6 +1047,7 @@ class DenseAnchorRegularizer:
         decode_mode: str = "tae",
         keep_loaded: bool = False,
         local_files_only: bool = False,
+        asset_specs: Mapping[DenseTask | str, Sapiens2DenseAssetSpec] | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.teacher_manager = teacher_manager
@@ -733,6 +1075,10 @@ class DenseAnchorRegularizer:
         self.decode_mode = decode_mode
         self.keep_loaded = bool(keep_loaded)
         self.local_files_only = bool(local_files_only)
+        supplied_assets = asset_specs or SAPIENS2_DENSE_1B_ASSETS
+        self.asset_specs = {DenseTask(task): spec for task, spec in supplied_assets.items()}
+        if any(task not in self.asset_specs or self.asset_specs[task].task != task.value for task in self.tasks):
+            raise ValueError("every enabled dense task requires a matching exact Sapiens2 1B asset")
         self.clock = clock
         self.enabled = bool(self.weight > 0 and any(self.task_weights.values()))
 
@@ -751,7 +1097,7 @@ class DenseAnchorRegularizer:
         if resident is not None and getattr(getattr(resident, "asset", None), "task", None) != task.value:
             self.teacher_manager.unload()
         return self.teacher_manager.load(
-            spec=SAPIENS2_DENSE_1B_ASSETS[task.value],
+            spec=self.asset_specs[task],
             device=device,
             local_files_only=self.local_files_only,
         )

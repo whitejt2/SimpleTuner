@@ -364,5 +364,73 @@ class TestSapiens2IdentityFields(unittest.TestCase):
                 self.assertIn("sapiens2_identity/", rendered)
 
 
+class TestSapiens2DenseFields(unittest.TestCase):
+    """Ensure dense anchoring is opt-in, complete, and pinned to official 1B assets."""
+
+    def setUp(self):
+        from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
+
+        self.registry = FieldRegistry()
+
+    def test_exact_dense_defaults_and_all_five_tasks(self):
+        expected = {
+            "sapiens2_model_size": "1b",
+            "sapiens2_dense_anchor_enabled": False,
+            "sapiens2_dense_anchor_tasks": ["pose", "seg", "normal", "pointmap", "matting"],
+            "sapiens2_dense_anchor_weight": 0.02,
+            "sapiens2_dense_pose_weight": 0.5,
+            "sapiens2_dense_seg_weight": 1.0,
+            "sapiens2_dense_normal_weight": 1.0,
+            "sapiens2_dense_pointmap_weight": 0.25,
+            "sapiens2_dense_matting_weight": 0.25,
+            "sapiens2_dense_start_step": 0,
+            "sapiens2_dense_end_step": 0,
+            "sapiens2_dense_every_n_steps": 8,
+            "sapiens2_dense_strict_targets": True,
+            "sapiens2_dense_predict_x0": True,
+            "sapiens2_dense_decode_mode": "tae",
+            "sapiens2_dense_keep_loaded": False,
+        }
+        for name, default in expected.items():
+            with self.subTest(name=name):
+                field = self.registry.get_field(name)
+                self.assertIsNotNone(field)
+                self.assertEqual(default, field.default_value)
+
+    def test_task_assets_are_exact_pinned_1b_fields(self):
+        from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS
+
+        for task, asset in SAPIENS2_DENSE_1B_ASSETS.items():
+            with self.subTest(task=task):
+                repo = self.registry.get_field(f"sapiens2_dense_{task}_repo")
+                revision = self.registry.get_field(f"sapiens2_dense_{task}_revision")
+                self.assertEqual(asset.repo_id, repo.default_value)
+                self.assertEqual(asset.revision, revision.default_value)
+                self.assertTrue(self.registry.validate_field_value(repo.name, "facebook/sapiens2-pose-0.3b"))
+                self.assertTrue(self.registry.validate_field_value(revision.name, "main"))
+
+    def test_dense_cli_preserves_tasks_cache_and_cadence(self):
+        from simpletuner.helpers.configuration.cmd_args import get_argument_parser
+
+        args = get_argument_parser().parse_args(
+            [
+                "--model_family", "krea2",
+                "--output_dir", "/tmp/simpletuner-test",
+                "--model_type", "lora",
+                "--optimizer", "adamw_bf16",
+                "--data_backend_config", "/tmp/backend.json",
+                "--sapiens2_dense_anchor_enabled", "true",
+                "--sapiens2_dense_anchor_tasks", "pose,seg,normal,pointmap,matting",
+                "--sapiens2_dense_target_cache_dir", "/private/dense-cache",
+                "--sapiens2_dense_every_n_steps", "8",
+            ]
+        )
+
+        self.assertTrue(args.sapiens2_dense_anchor_enabled)
+        self.assertEqual("pose,seg,normal,pointmap,matting", args.sapiens2_dense_anchor_tasks)
+        self.assertEqual("/private/dense-cache", args.sapiens2_dense_target_cache_dir)
+        self.assertEqual(8, args.sapiens2_dense_every_n_steps)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PRESET_PATH = REPOSITORY_ROOT / "config/examples/krea2/krea2-peft-cradio-sapiens-v1.json"
 CRADIO_URI = "radio:c-radio_v4-h:adaptor=siglip2-g"
 SAPIENS2_REPO = "facebook/sapiens2-pretrain-1b"
+DENSE_TASKS = ["pose", "seg", "normal", "pointmap", "matting"]
 
 
 class KreaExperimentalPresetTests(unittest.TestCase):
@@ -34,6 +35,14 @@ class KreaExperimentalPresetTests(unittest.TestCase):
         self.assertEqual("nearest", preset["sapiens2_identity_similarity_mode"])
         self.assertEqual("tae", preset["sapiens2_identity_decode_mode"])
         self.assertFalse(preset["sapiens2_identity_keep_loaded"])
+        self.assertEqual("1b", preset["sapiens2_model_size"])
+        self.assertTrue(preset["sapiens2_dense_anchor_enabled"])
+        self.assertEqual(DENSE_TASKS, preset["sapiens2_dense_anchor_tasks"])
+        self.assertEqual(8, preset["sapiens2_dense_every_n_steps"])
+        self.assertTrue(preset["sapiens2_dense_strict_targets"])
+        self.assertTrue(preset["sapiens2_dense_predict_x0"])
+        self.assertEqual("tae", preset["sapiens2_dense_decode_mode"])
+        self.assertFalse(preset["sapiens2_dense_keep_loaded"])
         self.assertEqual(Krea2._validate_krea2_specific(preset), [])
 
     def test_public_preset_contains_no_private_or_operational_values(self):
@@ -55,8 +64,29 @@ class KreaExperimentalPresetTests(unittest.TestCase):
                 "sapiens2_identity_cache_dir",
                 "sapiens2_identity_reference_map",
                 "sapiens2_identity_cache_map",
+                "sapiens2_dense_target_cache_dir",
             }.intersection(preset)
         )
+
+    def test_krea_validator_rejects_non_1b_or_non_x0_dense_substitutions(self):
+        from simpletuner.helpers.models.krea2.model import Krea2
+
+        base = {
+            "model_family": "krea2",
+            "sapiens2_dense_anchor_enabled": True,
+            "sapiens2_dense_anchor_tasks": ["pose"],
+        }
+        mutations = (
+            ("sapiens2_model_size", "0.3b"),
+            ("sapiens2_dense_pose_repo", "facebook/sapiens2-pose-0.3b"),
+            ("sapiens2_dense_pose_revision", "main"),
+            ("sapiens2_dense_strict_targets", False),
+            ("sapiens2_dense_predict_x0", False),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                results = Krea2._validate_krea2_specific({**base, field: value})
+                self.assertIn(field, {result.field for result in results if not result.passed})
 
     def test_allowlisted_merge_preserves_private_and_training_settings(self):
         from scripts.merge_krea_experimental_preset import EXPERIMENTAL_KEYS, load_preset, merge_preset
@@ -77,6 +107,7 @@ class KreaExperimentalPresetTests(unittest.TestCase):
             "sapiens2_identity_cache_dir",
             "sapiens2_identity_reference_map",
             "sapiens2_identity_cache_map",
+            "sapiens2_dense_target_cache_dir",
         ):
             with self.subTest(key=key):
                 self.assertEqual(merged[key], active[key])
@@ -194,6 +225,7 @@ class KreaExperimentalPresetTests(unittest.TestCase):
             "sapiens2_identity_cache_dir": "/srv/private/identity-cache",
             "sapiens2_identity_reference_map": {"subject-a": "/srv/private/a"},
             "sapiens2_identity_cache_map": {"subject-a": "/srv/private/cache-a"},
+            "sapiens2_dense_target_cache_dir": "/srv/private/dense-cache",
             "crepa_enabled": False,
             "crepa_encoder": "dinov2_vitg14",
             "urepa_enabled": False,

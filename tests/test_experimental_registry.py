@@ -103,6 +103,20 @@ class ExperimentalRegistryTests(unittest.TestCase):
         self.assertIn("transformers", feature.required_dependencies)
         self.assertIn("huggingface-hub", feature.required_dependencies)
 
+    def test_sapiens2_dense_entry_exposes_all_tasks_and_canonical_configuration(self):
+        feature = self.registry.get("sapiens2-dense-anchors")
+
+        self.assertEqual(UpstreamLifecycle.PARTIAL, feature.lifecycle)
+        self.assertEqual("sapiens2_dense_anchor_enabled", feature.enable_field)
+        self.assertEqual("sapiens2_dense_anchor_enabled", feature.field_names[0])
+        self.assertIn("sapiens2_dense_anchor_tasks", feature.field_names)
+        for task in ("pose", "seg", "normal", "pointmap", "matting"):
+            self.assertIn(f"sapiens2_dense_{task}_repo", feature.field_names)
+            self.assertIn(f"sapiens2_dense_{task}_revision", feature.field_names)
+            self.assertIn(f"sapiens2_dense_{task}_weight", feature.field_names)
+        self.assertIn("transformers", feature.required_dependencies)
+        self.assertIn("safetensors", feature.required_dependencies)
+
 
 if __name__ == "__main__":
     unittest.main()

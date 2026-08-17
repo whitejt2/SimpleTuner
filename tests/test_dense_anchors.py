@@ -13,9 +13,11 @@ from simpletuner.helpers.training.dense_anchors import (
     DENSE_TASK_ORDER,
     DenseTask,
     DenseTaskAdapter,
+    DenseAnchorConfig,
     DenseAnchorRegularizer,
     DenseTargetPreflight,
     DenseTargetRequest,
+    DenseTargetRequestBuilder,
     DenseTargetSet,
     Sapiens2AnchorCoordinator,
     Sapiens2DensePreprocessSpec,
@@ -59,6 +61,51 @@ class DenseAssetSpecTests(unittest.TestCase):
                 repo_id=SAPIENS2_DENSE_1B_ASSETS["seg"].repo_id,
                 revision=SAPIENS2_DENSE_1B_ASSETS["pose"].revision,
             )
+
+
+class DenseAnchorConfigTests(unittest.TestCase):
+    def test_globally_disabled_defaults_still_resolve_all_exact_1b_assets(self):
+        config = DenseAnchorConfig.from_config({})
+
+        self.assertFalse(config.enabled)
+        self.assertEqual("1b", config.model_size)
+        self.assertEqual(DENSE_TASK_ORDER, config.tasks)
+        self.assertEqual(8, config.every_n_steps)
+        self.assertEqual(
+            {task: SAPIENS2_DENSE_1B_ASSETS[task.value] for task in DENSE_TASK_ORDER},
+            config.asset_specs,
+        )
+
+    def test_enabled_config_parses_cli_tasks_weights_cache_and_lifecycle(self):
+        config = DenseAnchorConfig.from_config(
+            {
+                "sapiens2_dense_anchor_enabled": "true",
+                "sapiens2_dense_anchor_tasks": "pose,seg,normal,pointmap,matting",
+                "sapiens2_dense_target_cache_dir": "/private/cache",
+                "sapiens2_dense_pose_weight": 0.75,
+                "sapiens2_dense_start_step": 16,
+                "sapiens2_dense_end_step": 160,
+                "sapiens2_dense_every_n_steps": 8,
+                "sapiens2_dense_decode_mode": "tae",
+            }
+        )
+
+        self.assertTrue(config.enabled)
+        self.assertEqual(DENSE_TASK_ORDER, config.tasks)
+        self.assertEqual(0.75, config.task_weights[DenseTask.POSE])
+        self.assertEqual("/private/cache", config.target_cache_dir)
+        self.assertEqual((16, 160), (config.start_step, config.end_step))
+
+    def test_non_1b_duplicate_or_non_x0_config_is_rejected(self):
+        invalid = (
+            {"sapiens2_model_size": "0.3b"},
+            {"sapiens2_dense_anchor_tasks": "pose,pose"},
+            {"sapiens2_dense_anchor_enabled": True, "sapiens2_dense_predict_x0": False},
+            {"sapiens2_dense_anchor_enabled": True, "sapiens2_dense_strict_targets": False},
+        )
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                DenseAnchorConfig.from_config(payload)
 
 
 class DenseTaskAdapterTests(unittest.TestCase):
@@ -226,6 +273,116 @@ class FakeDenseAccelerator:
         self.barriers += 1
 
 
+class DenseTargetRequestBuilderTests(unittest.TestCase):
+    def test_builds_privacy_safe_lazy_requests_for_only_selected_training_samples(self):
+        load_calls = []
+
+        class Metadata:
+            id = "people"
+            aspect_ratio_bucket_indices = {"1.0": ["/private/a.png", "/private/b.png"]}
+
+            @staticmethod
+            def get_metadata_by_filepath(filepath):
+                return {
+                    "original_size": (96, 80),
+                    "intermediary_size": (64, 64),
+                    "target_size": (64, 64),
+                    "crop_coordinates": (0, 0),
+                    "aspect_ratio": 1.0,
+                    "filepath_marker": filepath,
+                }
+
+        class Tracker:
+            @staticmethod
+            def get_data_backends(*args, **kwargs):
+                del args, kwargs
+                return {
+                    "people": {
+                        "id": "people",
+                        "dataset_type": "image",
+                        "config": {"crop": True, "resolution": 1.0, "resolution_type": "area"},
+                        "metadata_backend": Metadata(),
+                        "data_backend": object(),
+                    },
+                    "captions": {"id": "captions", "dataset_type": "caption"},
+                }
+
+        def source_fingerprint(_backend, filepath, _metadata):
+            return f"fingerprint:{Path(filepath).name}"
+
+        def image_loader(_backend, filepath, metadata):
+            def load():
+                load_calls.append(filepath)
+                self.assertEqual(filepath, metadata["filepath_marker"])
+                return torch.ones(1, 3, 64, 64)
+
+            return load
+
+        requests = DenseTargetRequestBuilder(
+            state_tracker=Tracker,
+            source_fingerprint=source_fingerprint,
+            image_loader=image_loader,
+        ).build()
+
+        self.assertEqual(2, len(requests))
+        self.assertEqual([], load_calls)
+        self.assertEqual([dense_sample_id("people", path) for path in ("/private/a.png", "/private/b.png")], [request.sample_id for request in requests])
+        self.assertNotIn("/private", repr(requests[0].transform))
+        self.assertEqual((64, 64), requests[0].output_size)
+        self.assertEqual((1, 3, 64, 64), tuple(requests[0].load_image().shape))
+        self.assertEqual(["/private/a.png"], load_calls)
+
+    def test_rejects_missing_geometry_or_empty_selected_manifest(self):
+        class EmptyTracker:
+            @staticmethod
+            def get_data_backends(*args, **kwargs):
+                return {}
+
+        with self.assertRaisesRegex(ValueError, "selected image samples"):
+            DenseTargetRequestBuilder(state_tracker=EmptyTracker).build()
+
+    def test_distributed_path_union_builds_the_same_manifest_on_every_rank(self):
+        class Metadata:
+            id = "people"
+            aspect_ratio_bucket_indices = {"1.0": ["a.png"]}
+
+            @staticmethod
+            def get_metadata_by_filepath(_filepath):
+                return {
+                    "original_size": (2, 2),
+                    "intermediary_size": (2, 2),
+                    "target_size": (2, 2),
+                    "crop_coordinates": (0, 0),
+                    "aspect_ratio": 1.0,
+                }
+
+        class Tracker:
+            @staticmethod
+            def get_data_backends(*args, **kwargs):
+                return {
+                    "people": {
+                        "id": "people",
+                        "dataset_type": "image",
+                        "config": {},
+                        "metadata_backend": Metadata(),
+                        "data_backend": object(),
+                    }
+                }
+
+        requests = DenseTargetRequestBuilder(
+            state_tracker=Tracker,
+            source_fingerprint=lambda _backend, filepath, _metadata: f"source:{filepath}",
+            image_loader=lambda _backend, _filepath, _metadata: lambda: torch.ones(1, 3, 2, 2),
+            path_union=lambda backend_id, paths: tuple(sorted({*paths, "remote-rank.png"})),
+        ).build()
+
+        self.assertEqual(2, len(requests))
+        self.assertEqual(
+            {dense_sample_id("people", "a.png"), dense_sample_id("people", "remote-rank.png")},
+            {request.sample_id for request in requests},
+        )
+
+
 class DenseTargetPreflightTests(unittest.TestCase):
     def _request(self, sample_id="sample-a", **overrides):
         values = {
@@ -343,7 +500,7 @@ class DenseTargetPreflightTests(unittest.TestCase):
 
             self.assertEqual(1.0, result.cache_hit_rate)
             self.assertEqual([], manager.load_order)
-            self.assertEqual(5, accelerator.barriers)
+            self.assertEqual(6, accelerator.barriers)
 
             missing_request = self._request("missing")
             with self.assertRaisesRegex(RuntimeError, "missing cached Sapiens2 dense target"):
@@ -750,6 +907,77 @@ class DenseBatchAttachmentTests(unittest.TestCase):
         foundation.sapiens2_anchor_coordinator = resumed
         foundation.load_auxiliary_state_dict(state)
         self.assertEqual(coordinator.state_dict(), resumed.state_dict())
+
+
+class DenseFoundationIntegrationTests(unittest.TestCase):
+    def _foundation(self, config):
+        foundation = object.__new__(ConcreteImageFoundation)
+        foundation.config = config
+        foundation.accelerator = SimpleNamespace(
+            device=torch.device("cpu"),
+            is_main_process=True,
+            wait_for_everyone=lambda: None,
+        )
+        foundation.identity_anchor_regularizer = None
+        foundation.dense_anchor_regularizer = None
+        foundation.sapiens2_anchor_coordinator = None
+        foundation._dense_teacher_manager = None
+        foundation._dense_target_set = None
+        return foundation
+
+    def test_disabled_dense_config_constructs_no_manifest_or_teacher(self):
+        foundation = self._foundation(SimpleNamespace(sapiens2_dense_anchor_enabled=False))
+        with (
+            patch("simpletuner.helpers.models.common.DenseTargetRequestBuilder") as builder,
+            patch("simpletuner.helpers.models.common.Sapiens2DenseTeacherManager") as manager,
+        ):
+            ImageModelFoundation._init_dense_anchor_regularizer(foundation)
+
+        builder.assert_not_called()
+        manager.assert_not_called()
+        self.assertIsNone(foundation.dense_anchor_regularizer)
+
+    def test_enabled_dense_config_preflights_targets_and_joins_shared_coordinator(self):
+        config = SimpleNamespace(
+            sapiens2_dense_anchor_enabled=True,
+            sapiens2_dense_anchor_tasks="pose,seg,normal,pointmap,matting",
+            sapiens2_dense_target_cache_dir="/tmp/dense-cache",
+            sapiens2_dense_every_n_steps=8,
+            sapiens2_dense_decode_mode="tae",
+        )
+        foundation = self._foundation(config)
+        manager = FakeDenseTeacherManager()
+        request = DenseTargetRequest(
+            sample_id="sample",
+            source_fingerprint="source",
+            dataset_fingerprint="dataset",
+            transform={},
+            image=torch.ones(1, 3, 2, 2),
+            output_size=(2, 2),
+            target_parameters={},
+        )
+        target_set = DenseTargetSet(
+            targets_by_sample={"sample": {DenseTask.POSE: torch.ones(308, 2, 2)}},
+            masks_by_sample={"sample": {DenseTask.POSE: torch.ones(1, 2, 2)}},
+            cache_hit_rate=1.0,
+            sample_count=1,
+            target_count=1,
+        )
+        with (
+            patch("simpletuner.helpers.models.common.Sapiens2DenseTeacherManager", return_value=manager),
+            patch("simpletuner.helpers.models.common.DenseTargetRequestBuilder") as builder,
+            patch("simpletuner.helpers.models.common.DenseTargetPreflight") as preflight,
+        ):
+            builder.return_value.build.return_value = (request,)
+            preflight.return_value.prepare.return_value = target_set
+            ImageModelFoundation._init_dense_anchor_regularizer(foundation)
+            ImageModelFoundation._init_sapiens2_anchor_coordinator(foundation)
+
+        self.assertIs(target_set, foundation._dense_target_set)
+        self.assertEqual(DENSE_TASK_ORDER, foundation.dense_anchor_regularizer.tasks)
+        self.assertEqual(8, foundation.dense_anchor_regularizer.every_n_steps)
+        self.assertIsNotNone(foundation.sapiens2_anchor_coordinator)
+        self.assertTrue(foundation.sapiens2_anchor_coordinator.enabled)
 
 
 if __name__ == "__main__":

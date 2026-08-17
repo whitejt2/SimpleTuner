@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
@@ -30,6 +31,18 @@ class PreflightCheck:
 
 
 @dataclass(frozen=True)
+class ExperimentalTaskStatus:
+    """Public-safe readiness row for one task in a multi-asset project."""
+
+    task: str
+    asset: str
+    selected: bool
+    download_state: str
+    target_state: str
+    readiness: str
+
+
+@dataclass(frozen=True)
 class ExperimentalProject:
     """Configuration-aware view of static experimental feature metadata."""
 
@@ -44,6 +57,7 @@ class ExperimentalProject:
     configure_url: str
     documentation_url: str
     issue_url: str
+    task_statuses: Tuple[ExperimentalTaskStatus, ...] = ()
 
 
 DependencyProbe = Callable[[str], bool]
@@ -209,6 +223,70 @@ class ExperimentalProjectsService:
             return max((check.readiness for check in checks), key=self._READINESS_PRIORITY.__getitem__)
         return FeatureReadiness.READY if enabled else FeatureReadiness.DISABLED
 
+    def _dense_task_statuses(self, config: Mapping[str, Any]) -> Tuple[ExperimentalTaskStatus, ...]:
+        from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS
+
+        configured = self._config_value(config, "sapiens2_dense_anchor_tasks")
+        if configured is None:
+            configured = list(SAPIENS2_DENSE_1B_ASSETS)
+        elif isinstance(configured, str):
+            configured = [item.strip() for item in configured.split(",") if item.strip()]
+        selected_tasks = set(configured if isinstance(configured, (list, tuple, set)) else ())
+        configured_hub = self._config_value(config, "cache_dir")
+        if configured_hub:
+            hub_root = Path(str(configured_hub)).expanduser()
+        elif os.environ.get("HF_HUB_CACHE"):
+            hub_root = Path(os.environ["HF_HUB_CACHE"]).expanduser()
+        else:
+            hub_root = Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub"
+        configured_targets = self._config_value(config, "sapiens2_dense_target_cache_dir")
+        target_root = Path(str(configured_targets or "~/.cache/simpletuner/sapiens2_dense")).expanduser()
+        marker = {}
+        marker_path = target_root / ".sapiens2_dense_status.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8")) if marker_path.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            marker = {}
+        marker_tasks = marker.get("tasks", {}) if marker.get("schema_version") == 1 else {}
+        sample_count = marker.get("sample_count", 0)
+
+        rows = []
+        for task, asset in SAPIENS2_DENSE_1B_ASSETS.items():
+            repo_folder = f"models--{asset.repo_id.replace('/', '--')}"
+            snapshot = hub_root / repo_folder / "snapshots" / asset.revision
+            has_config = (snapshot / "config.json").is_file()
+            has_processor = (snapshot / "preprocessor_config.json").is_file()
+            has_weights = any(snapshot.glob("*.safetensors")) or any(snapshot.glob("*.bin"))
+            download_state = "cached" if has_config and has_processor and has_weights else "download required"
+            task_marker = marker_tasks.get(task, {}) if isinstance(marker_tasks, Mapping) else {}
+            target_complete = (
+                isinstance(sample_count, int)
+                and sample_count > 0
+                and task_marker.get("revision") == asset.revision
+                and task_marker.get("target_count") == sample_count
+            )
+            target_state = "complete" if target_complete else "preflight required"
+            selected = task in selected_tasks
+            if not selected:
+                readiness = "disabled"
+            elif download_state == "cached" and target_complete:
+                readiness = "ready"
+            elif download_state != "cached":
+                readiness = "download required"
+            else:
+                readiness = "preflight required"
+            rows.append(
+                ExperimentalTaskStatus(
+                    task=task,
+                    asset=asset.repo_id,
+                    selected=selected,
+                    download_state=download_state,
+                    target_state=target_state,
+                    readiness=readiness,
+                )
+            )
+        return tuple(rows)
+
     def _project(self, feature: ExperimentalFeature, config: Mapping[str, Any]) -> ExperimentalProject:
         enabled = self._enabled(feature, config)
         checks = self._checks(feature, config)
@@ -231,6 +309,7 @@ class ExperimentalProjectsService:
             configure_url=configure_url,
             documentation_url=feature.documentation_url,
             issue_url=feature.issue_url,
+            task_statuses=self._dense_task_statuses(config) if feature.slug == "sapiens2-dense-anchors" else (),
         )
 
     def list_features(self, config: Optional[Mapping[str, Any]] = None) -> Tuple[ExperimentalProject, ...]:
@@ -246,6 +325,7 @@ experimental_projects_service = ExperimentalProjectsService()
 
 __all__ = [
     "ExperimentalProject",
+    "ExperimentalTaskStatus",
     "ExperimentalProjectsService",
     "PreflightCheck",
     "experimental_projects_service",

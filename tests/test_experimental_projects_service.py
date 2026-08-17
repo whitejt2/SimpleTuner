@@ -1,6 +1,7 @@
 """Tests for read-only experimental Projects catalog aggregation."""
 
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -134,6 +135,50 @@ class ExperimentalProjectsServiceTests(unittest.TestCase):
 
         self.assertEqual(FeatureReadiness.READY, ready.readiness)
         self.assertEqual((), ready.checks)
+
+    def test_dense_project_exposes_compact_five_task_asset_and_cache_status(self):
+        from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hub = root / "hub"
+            target_cache = root / "targets"
+            pose = SAPIENS2_DENSE_1B_ASSETS["pose"]
+            snapshot = hub / "models--facebook--sapiens2-pose-1b" / "snapshots" / pose.revision
+            snapshot.mkdir(parents=True)
+            (snapshot / "config.json").write_text("{}", encoding="utf-8")
+            (snapshot / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+            (snapshot / "model.safetensors").write_bytes(b"placeholder")
+            target_cache.mkdir()
+            (target_cache / ".sapiens2_dense_status.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "sample_count": 2,
+                        "tasks": {"pose": {"revision": pose.revision, "target_count": 2}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            project = self.make_service().get_feature(
+                "sapiens2-dense-anchors",
+                {
+                    "model_family": "krea2",
+                    "sapiens2_dense_anchor_enabled": True,
+                    "sapiens2_dense_anchor_tasks": ["pose", "seg", "normal", "pointmap", "matting"],
+                    "cache_dir": str(hub),
+                    "sapiens2_dense_target_cache_dir": str(target_cache),
+                },
+            )
+
+        self.assertEqual(5, len(project.task_statuses))
+        pose_row = project.task_statuses[0]
+        self.assertEqual("pose", pose_row.task)
+        self.assertEqual("cached", pose_row.download_state)
+        self.assertEqual("complete", pose_row.target_state)
+        self.assertEqual("ready", pose_row.readiness)
+        self.assertEqual("download required", project.task_statuses[1].download_state)
+        self.assertEqual("preflight required", project.task_statuses[1].target_state)
 
 
 if __name__ == "__main__":

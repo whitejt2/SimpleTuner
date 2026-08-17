@@ -102,6 +102,20 @@ class ExperimentalProjectsRoutesTests(APITestCase, unittest.TestCase):
         self.assertEqual("sapiens2_identity_anchor_enabled", payload["fields"][0]["name"])
         self.assertIn("sapiens2_identity_reference_dir", {field["name"] for field in payload["fields"]})
 
+    def test_dense_detail_renders_five_task_status_rows(self):
+        self.client.app.dependency_overrides[get_config_data] = lambda: {
+            "model_family": "krea2",
+            "sapiens2_dense_anchor_enabled": True,
+            "sapiens2_dense_anchor_tasks": ["pose", "seg", "normal", "pointmap", "matting"],
+        }
+
+        response = self.client.get("/web/trainer/projects/sapiens2-dense-anchors")
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(5, response.text.count('data-dense-task-row="true"'))
+        self.assertIn("Pose", response.text)
+        self.assertIn("Matting", response.text)
+
 
 if __name__ == "__main__":
     unittest.main()

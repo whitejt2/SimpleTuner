@@ -73,6 +73,37 @@ class TestTrainingSample(unittest.TestCase):
         sample = TrainingSample(self.image, self.data_backend_id, self.image_metadata)
         self.assertEqual(sample.original_size, (1024, 768))
 
+    def test_dense_anchor_mode_replays_persisted_crop_geometry_exactly(self):
+        pixels = np.arange(6 * 8 * 3, dtype=np.uint8).reshape(6, 8, 3)
+        image = Image.fromarray(pixels, mode="RGB")
+        metadata = {
+            "original_size": (8, 6),
+            "intermediary_size": (8, 6),
+            "target_size": (4, 4),
+            "crop_coordinates": (1, 2),
+            "aspect_ratio": 1.0,
+        }
+        StateTracker.set_args(MagicMock(sapiens2_dense_anchor_enabled=True))
+        StateTracker.get_data_backend_config = MagicMock(
+            return_value={
+                "crop": True,
+                "crop_style": "random",
+                "crop_aspect": "square",
+                "resolution": 4,
+                "resolution_type": "pixel",
+                "target_downsample_size": None,
+                "maximum_image_size": None,
+                "aspect_bucket_alignment": 1,
+            }
+        )
+
+        prepared = TrainingSample(image, self.data_backend_id, metadata).prepare()
+
+        expected = pixels[1:5, 2:6]
+        np.testing.assert_array_equal(np.asarray(prepared.image), expected)
+        self.assertEqual((1, 2), prepared.crop_coordinates)
+        self.assertEqual((4, 4), prepared.target_size)
+
     def test_training_sample_path_preserves_relative_source_key_for_empty_source_root(self):
         class SourceBackend:
             def get_abs_path(self, sample_path):

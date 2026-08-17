@@ -659,6 +659,28 @@ class TrainingSample:
         """
         if not self.crop_enabled:
             return self
+        args = StateTracker.get_args()
+        dense_anchor_enabled = (
+            bool(args.get("sapiens2_dense_anchor_enabled", args.get("--sapiens2_dense_anchor_enabled", False)))
+            if isinstance(args, dict)
+            else bool(getattr(args, "sapiens2_dense_anchor_enabled", False))
+        )
+        if dense_anchor_enabled and self.valid_metadata and isinstance(self.image, Image.Image):
+            # Dense targets are reconstructed from this persisted geometry after
+            # VAE caching. Replaying it here prevents random-crop drift between
+            # the latent being trained and the Sapiens2 target supervising it.
+            intermediary = tuple(int(value) for value in self.intermediary_size)
+            target_width, target_height = (int(value) for value in self.target_size)
+            crop_top, crop_left = (int(value) for value in self.crop_coordinates)
+            if tuple(self.image.size) != intermediary:
+                self.image = self.image.resize(intermediary, Image.Resampling.LANCZOS)
+            right = crop_left + target_width
+            bottom = crop_top + target_height
+            if crop_top < 0 or crop_left < 0 or right > self.image.width or bottom > self.image.height:
+                raise ValueError("Persisted dense-anchor crop geometry exceeds the prepared image")
+            self.image = self.image.crop((crop_left, crop_top, right, bottom))
+            self.current_size = self.target_size
+            return self
         self.calculate_target_size()
         self._downsample_before_crop()
         self.save_debug_image(f"images/{time.time()}-0.5-downsampled.png")

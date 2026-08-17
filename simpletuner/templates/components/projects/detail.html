@@ -35,6 +35,27 @@
         </div>
         {% endif %}
 
+        {% if project.task_statuses %}
+        <div class="table-responsive mt-3">
+            <table class="table table-sm align-middle mb-0" aria-label="Sapiens2 dense task readiness">
+                <thead>
+                    <tr><th>Task</th><th>Asset</th><th>Download</th><th>Targets</th><th>Readiness</th></tr>
+                </thead>
+                <tbody>
+                    {% for task in project.task_statuses %}
+                    <tr data-dense-task-row="true" data-dense-task="{{ task.task }}">
+                        <td>{{ task.task | title }}</td>
+                        <td><code>{{ task.asset }}</code></td>
+                        <td>{{ task.download_state }}</td>
+                        <td>{{ task.target_state }}</td>
+                        <td>{{ task.readiness }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+
         <div class="d-flex flex-wrap gap-2 mt-4">
             <a class="btn btn-primary btn-sm" data-project-configure="true" href="{{ project.configure_url }}">Configure</a>
             <a class="btn btn-outline-secondary btn-sm" href="{{ docs_url(project.documentation_url) }}">Documentation</a>
