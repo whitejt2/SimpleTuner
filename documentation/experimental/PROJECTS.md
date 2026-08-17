@@ -103,7 +103,8 @@ actual noised training weights. Tracker diagnostics report applied sigma,
 noise norm, tensor count, and parameter count. Legacy `weight_noise_*` CLI
 flags from the prototype remain aliases for the canonical
 `lora_weight_noise_*` controls. The maintained Krea preset exposes the option
-but does not enable it automatically.
+but does not enable it automatically. FSDP2 is rejected at configuration time
+because DTensor-sharded noise requires a separate distributed implementation.
 
 ## Privacy and ownership
 

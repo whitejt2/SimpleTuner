@@ -157,6 +157,12 @@ def validate_weight_noise_configuration(config: Any) -> WeightNoiseConfig:
     settings = WeightNoiseConfig.from_config(config)
     if settings.enabled and _config_value(config, "model_type", None, None) != "lora":
         raise ValueError("LoRA weight noise requires model_type='lora'")
+    if (
+        settings.enabled
+        and _boolean(_config_value(config, "fsdp_enable", None, False))
+        and str(_config_value(config, "fsdp_version", None, 2)) == "2"
+    ):
+        raise ValueError("LoRA weight noise is not supported with FSDP2")
     return settings
 
 

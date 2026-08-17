@@ -87,6 +87,18 @@ class WeightNoiseConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires model_type='lora'"):
             validate_weight_noise_configuration(config)
 
+    def test_enabled_weight_noise_rejects_fsdp2(self):
+        config = SimpleNamespace(
+            model_type="lora",
+            lora_weight_noise_enabled=True,
+            fsdp_enable=True,
+            fsdp_version=2,
+            seed=1,
+            max_train_steps=10,
+        )
+        with self.assertRaisesRegex(ValueError, "not supported with FSDP2"):
+            validate_weight_noise_configuration(config)
+
 
 class AdapterParameterSelectionTests(unittest.TestCase):
     def test_selects_only_trainable_lora_parameters_and_honors_exclusions(self):
