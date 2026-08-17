@@ -88,10 +88,10 @@ class WeightNoiseConfig:
             raise ValueError("lora_weight_noise_mode must be 'absolute' or 'relative'")
         if schedule not in {"constant", "linear", "cosine"}:
             raise ValueError("lora_weight_noise_schedule must be 'constant', 'linear', or 'cosine'")
-        if sigma < 0:
-            raise ValueError("lora_weight_noise_sigma must be non-negative")
-        if sigma_end < 0:
-            raise ValueError("lora_weight_noise_sigma_end must be non-negative")
+        if not math.isfinite(sigma) or sigma < 0:
+            raise ValueError("lora_weight_noise_sigma must be finite and non-negative")
+        if not math.isfinite(sigma_end) or sigma_end < 0:
+            raise ValueError("lora_weight_noise_sigma_end must be finite and non-negative")
         if start_step < 0:
             raise ValueError("lora_weight_noise_start_step must be non-negative")
         if end_step is not None and end_step < start_step:
@@ -217,16 +217,13 @@ class WeightNoiseInjector:
             return {}
 
         do_log = self.config.should_log(step)
-        noise_sq = 0.0
-        sigma_sum = 0.0
-        tensor_count = 0
-        parameter_count = 0
+        device_stats: dict[torch.device, torch.Tensor] = {}
 
         with torch.no_grad():
             for name, parameter in named_parameters:
                 sigma = self._sigma_for(parameter, base_sigma)
-                if sigma <= 0:
-                    continue
+                active = torch.isfinite(sigma) & sigma.gt(0)
+                safe_sigma = torch.where(active, sigma, torch.zeros_like(sigma))
                 generator = torch.Generator(device=parameter.device)
                 generator.manual_seed(_parameter_seed(self.config.seed, step, name))
                 noise = torch.randn(
@@ -235,16 +232,35 @@ class WeightNoiseInjector:
                     device=parameter.device,
                     dtype=torch.float32,
                 ).to(dtype=parameter.dtype)
-                noise.mul_(sigma)
+                noise.mul_(safe_sigma)
                 parameter.add_(noise)
-                tensor_count += 1
-                parameter_count += int(parameter.numel())
-                sigma_sum += sigma
                 if do_log:
-                    noise_sq += float(noise.detach().float().square().sum().item())
+                    stats = torch.stack(
+                        (
+                            noise.detach().float().square().sum(),
+                            safe_sigma.detach().float(),
+                            active.detach().float(),
+                            active.detach().float() * parameter.numel(),
+                        )
+                    )
+                    if parameter.device in device_stats:
+                        device_stats[parameter.device].add_(stats)
+                    else:
+                        device_stats[parameter.device] = stats
 
         self._last_applied_step = step
-        if not do_log or tensor_count == 0:
+        if not do_log:
+            return {}
+        noise_sq = sigma_sum = tensor_count = parameter_count = 0.0
+        for stats in device_stats.values():
+            device_noise_sq, device_sigma_sum, device_tensor_count, device_parameter_count = (
+                stats.detach().cpu().tolist()
+            )
+            noise_sq += device_noise_sq
+            sigma_sum += device_sigma_sum
+            tensor_count += device_tensor_count
+            parameter_count += device_parameter_count
+        if tensor_count == 0:
             return {}
         return {
             "regularization/weight_noise_norm": math.sqrt(noise_sq),
@@ -254,8 +270,7 @@ class WeightNoiseInjector:
             "regularization/weight_noise_param_count": float(parameter_count),
         }
 
-    def _sigma_for(self, parameter: torch.nn.Parameter, base_sigma: float) -> float:
+    def _sigma_for(self, parameter: torch.nn.Parameter, base_sigma: float) -> torch.Tensor:
         if self.config.mode == "absolute":
-            return float(base_sigma)
-        rms = float(parameter.detach().float().square().mean().sqrt().item())
-        return float(base_sigma) * rms if rms > 0 else 0.0
+            return torch.full((), float(base_sigma), device=parameter.device, dtype=torch.float32)
+        return parameter.detach().float().square().mean().sqrt().mul(float(base_sigma))

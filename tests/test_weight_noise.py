@@ -65,6 +65,10 @@ class WeightNoiseConfigTests(unittest.TestCase):
             ({"mode": "diagonal"}, "weight_noise_mode"),
             ({"schedule": "random"}, "weight_noise_schedule"),
             ({"sigma": -0.1}, "weight_noise_sigma"),
+            ({"sigma": float("nan")}, "weight_noise_sigma"),
+            ({"sigma": float("inf")}, "weight_noise_sigma"),
+            ({"sigma_end": float("nan")}, "weight_noise_sigma_end"),
+            ({"sigma_end": float("inf")}, "weight_noise_sigma_end"),
             ({"start_step": -1}, "weight_noise_start_step"),
             ({"start_step": 10, "end_step": 9}, "weight_noise_end_step"),
         )
@@ -337,6 +341,22 @@ class WeightNoiseTrainerIntegrationTests(unittest.TestCase):
         trainer.state = {"global_step": 20, "global_resume_step": 20}
         trainer.weight_noise_injector = None
         trainer._weight_noise_named_parameters = None
+
+        self.assertEqual(trainer._apply_lora_weight_noise(), {})
+        torch.testing.assert_close(component.lora_A_weight, torch.zeros(4))
+
+    def test_trainer_hook_skips_accelerate_overflow_step(self):
+        component = torch.nn.Module()
+        component.register_parameter("lora_A_weight", torch.nn.Parameter(torch.zeros(4)))
+        trainer = object.__new__(Trainer)
+        trainer.config = self._config()
+        trainer.model = self._Model(component)
+        trainer.accelerator = SimpleNamespace(optimizer_step_was_skipped=True)
+        trainer.lycoris_wrapped_network = None
+        trainer.state = {"global_step": 1, "global_resume_step": 0}
+        trainer.weight_noise_injector = None
+        trainer._weight_noise_named_parameters = None
+        trainer._weight_noise_parameter_signature = None
 
         self.assertEqual(trainer._apply_lora_weight_noise(), {})
         torch.testing.assert_close(component.lora_A_weight, torch.zeros(4))

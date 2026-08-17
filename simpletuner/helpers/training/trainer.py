@@ -3986,6 +3986,8 @@ class Trainer:
     def _apply_lora_weight_noise(self) -> dict[str, float]:
         if getattr(self.config, "model_type", None) != "lora":
             return {}
+        if getattr(getattr(self, "accelerator", None), "optimizer_step_was_skipped", False):
+            return {}
         settings = WeightNoiseConfig.from_config(self.config)
         if not settings.enabled:
             return {}
