@@ -11,7 +11,7 @@ The Hugging Face datasets backend allows you to:
 - Handle composite/grid images
 - Cache only the processed embeddings locally
 
-**Important**: SimpleTuner requires full dataset access to build aspect ratio buckets and calculate batch sizes. While Hugging Face supports streaming datasets, this feature is not compatible with SimpleTuner's architecture. Use filtering to reduce very large datasets to manageable sizes.
+**Important**: Streaming sources must use a bounded manifest. SimpleTuner makes one deterministic, finite pass to select rows and build aspect-ratio metadata; it will reject a streaming configuration that has neither a sample bound nor a time bound.
 
 ## Basic Configuration
 
@@ -45,7 +45,12 @@ To use a Hugging Face dataset, configure your dataloader with `"type": "huggingf
 - `image_column`: Column containing images (default: "image")
 - `caption_column`: Column(s) containing captions
 - `cache_dir`: Local cache directory for dataset files
-- `streaming`: ⚠️ **Currently not functional** - SimpleTuner tries to efficiently scan the dataset to build metadata and encoder caches.
+- `streaming`: Build and train from a deterministic bounded streaming manifest.
+- `streaming_seed`: Non-negative shuffle seed used to select and replay rows.
+- `streaming_manifest_sample_limit`: Maximum accepted rows; required unless a time limit is set.
+- `streaming_manifest_time_limit_seconds`: Positive scan-time bound checked between rows; required unless a sample limit is set.
+- `streaming_manifest_refresh`: `if-stale`, `always`, or `reuse`.
+- `streaming_manifest_path`: Optional explicit manifest location; shared storage is recommended for distributed runs.
 - `num_proc`: Number of processes for filtering (default: 16)
 
 ## Caption Configuration
@@ -236,7 +241,13 @@ This allows the standard SimpleTuner pipeline to work without modification.
 3. **Filtering**: Applied during initial load - filtered items won't be downloaded
 4. **Cache reuse**: Subsequent runs reuse cached metadata and embeddings
 
-**Note**: While Hugging Face datasets support streaming, SimpleTuner requires full dataset access to build aspect buckets and calculate batch sizes. Very large datasets should be filtered to a manageable size.
+### Bounded streaming behavior
+
+Place streaming controls in the nested `huggingface` object. Pin `revision` to a dataset commit when exact reproducibility matters. The default manifest location is `streaming-manifest-v1.json` below the backend Hugging Face cache directory.
+
+The manifest contains hashed identities, dimensions, caption-presence flags, and integrity metadata—not image bytes, caption text, access tokens, or source-local paths. SimpleTuner deterministically replays the remote stream to retrieve selected rows, so reusing a manifest offline can validate membership but cannot provide uncached training samples. Derived bucket, metadata, and caption caches are invalidated when the manifest specification or checksum changes. For private datasets, provide `HF_TOKEN` through the runtime environment; the WebUI does not persist the connection-test token.
+
+In distributed training, rank zero writes the manifest atomically and every other rank verifies the same result after synchronization. Use `if-stale` for normal recovery, `always` to force rebuilding, and `reuse` when contacting the source to rebuild would be an error. A corrupt, incomplete, missing, or mismatched manifest is never accepted silently.
 
 ## Limitations
 

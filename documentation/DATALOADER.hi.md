@@ -1316,6 +1316,40 @@ Hugging Face dataset का उपयोग करने का एक बेस
 }
 ```
 
+#### सीमित streaming manifest
+
+पूरा dataset स्थानीय रूप से materialize किए बिना उपयोग करने के लिए `huggingface.streaming` चालू करें। Streaming हमेशा सीमित होनी चाहिए: `streaming_manifest_sample_limit`, `streaming_manifest_time_limit_seconds`, या दोनों सेट करें। Sample limit केवल स्वीकार की गई image rows गिनती है। Time limit rows के बीच जाँची जाती है और चल रही network read को बीच में नहीं रोकती।
+
+```json
+{
+  "id": "bounded-stream",
+  "type": "huggingface",
+  "dataset_name": "user/dataset",
+  "split": "train",
+  "revision": "पूर्ण-dataset-commit-sha",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/bounded-stream/manifest.json"
+  }
+}
+```
+
+- दोहराने योग्य चयन के लिए `revision` को commit पर pin करें। Dataset identity, subset, split, revision, seed, limits, columns और schema fingerprint में शामिल होते हैं; floating branch remote bytes बदल सकती है।
+- `if-stale` सटीक match reuse करता है और अन्यथा rebuild, `always` rebuild करता है, तथा `reuse` मौजूदा सटीक match अनिवार्य करता है और rebuild के लिए source से संपर्क नहीं करता।
+- Path न देने पर backend के Hugging Face cache में `streaming-manifest-v1.json` बनता है। Distributed run में shared storage उपयोग करें: rank zero atomically लिखता है और बाकी ranks वही checksum जाँचते हैं।
+- Manifest में hashed identities/fingerprints, source positions, dimensions और caption-presence flags होते हैं; image bytes, caption text, tokens या source-local paths नहीं। Offline validation संभव है, लेकिन uncached training samples के लिए stream replay चाहिए।
+- Bucket, metadata और caption caches spec तथा checksum से बँधे हैं। Seed, limit, revision, column या चुनी rows बदलने पर caches invalidate होते हैं।
+- Private repo के लिए runtime environment में `HF_TOKEN` दें। WebUI connection-test token अस्थायी है और persist नहीं होता।
+- रुकावट के बाद atomically पूरा manifest `if-stale` या `reuse` से उपयोग करें। अधूरा, corrupt, missing या mismatched manifest अस्वीकार होता है; rebuild के लिए `if-stale`/`always` उपयोग करें।
+
 ### Webshart Datasets
 
 Webshart datasets `webshart` package के जरिए WebDataset-style tar shards लोड करते हैं। यह backend aspect bucketing के लिए logical sample metadata उपयोग करता है, इसलिए paired JSON sidecars trainable samples नहीं माने जाते।

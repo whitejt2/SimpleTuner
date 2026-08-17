@@ -1316,6 +1316,40 @@ SimpleTuner 现在支持直接从 Hugging Face Hub 加载数据集，无需完�
 }
 ```
 
+#### 有界流式 manifest
+
+启用 `huggingface.streaming` 可避免把整个数据集物化到本地。流式处理必须有限：需设置 `streaming_manifest_sample_limit`、`streaming_manifest_time_limit_seconds`，或两者都设置。样本上限只计算已接受的图像行；时间上限在行之间检查，无法中断已经开始的网络读取。
+
+```json
+{
+  "id": "bounded-stream",
+  "type": "huggingface",
+  "dataset_name": "user/dataset",
+  "split": "train",
+  "revision": "完整的数据集commit-sha",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/bounded-stream/manifest.json"
+  }
+}
+```
+
+- 为稳定复现选样，请把 `revision` 固定到 commit。数据集身份、subset、split、revision、seed、上限、列和 schema 都进入 fingerprint；浮动 branch 仍可能改变远端字节。
+- `if-stale` 会复用精确匹配，否则重建；`always` 强制重建；`reuse` 要求已有精确匹配，且不会为了重建访问源。
+- 未指定路径时使用 backend 的 Hugging Face cache 下的 `streaming-manifest-v1.json`。分布式运行应使用共享存储：rank zero 原子写入，其他 rank 验证相同 checksum。
+- manifest 只保存哈希后的身份/指纹、源行位置、尺寸和 caption 是否存在；不保存图像字节、caption 文本、token 或源本地路径。它可离线验证，但未缓存的训练样本仍需重放 stream。
+- bucket、metadata 和 caption cache 同时绑定 spec 与 checksum。seed、上限、revision、列或选中行变化时会失效。
+- 私有 repo 请在运行环境中设置 `HF_TOKEN`。WebUI 连接测试的 token 仅临时使用，不会持久化。
+- 中断后可通过 `if-stale` 或 `reuse` 使用原子完成的 manifest。不完整、损坏、缺失或不匹配的文件会被拒绝；需要时用 `if-stale`/`always` 重建。
+
 ### Webshart 数据集
 
 Webshart 数据集通过 `webshart` 包加载 WebDataset 风格的 tar shards。该 backend 使用逻辑样本 metadata 进行 aspect bucketing，因此配对的 JSON sidecar 不会被当作可训练样本。

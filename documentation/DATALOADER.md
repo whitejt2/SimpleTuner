@@ -1362,6 +1362,41 @@ For a basic example of how to use a Hugging Face dataset, set `"type": "huggingf
 }
 ```
 
+#### Bounded streaming manifests
+
+Set `huggingface.streaming` to avoid materializing the complete source dataset. Streaming is deliberately finite: every streaming backend must define `streaming_manifest_sample_limit`, `streaming_manifest_time_limit_seconds`, or both. The sample limit counts accepted image rows; skipped or filtered rows do not consume it. A time limit is checked between source rows and therefore cannot interrupt a network read already in progress.
+
+```json
+{
+  "id": "my-bounded-stream",
+  "type": "huggingface",
+  "dataset_type": "image",
+  "dataset_name": "username/dataset-name",
+  "split": "train",
+  "revision": "full-dataset-commit-sha",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/my-bounded-stream/manifest.json"
+  }
+}
+```
+
+- Pin `revision` to a commit for reproducible membership. The dataset identity, subset, split, revision, seed, bounds, image/caption columns, and manifest schema are fingerprinted. A floating branch can still change remote bytes even when the local configuration is unchanged.
+- `streaming_manifest_refresh` accepts `if-stale` (reuse an exact match, otherwise rebuild), `always` (rebuild), or `reuse` (require an existing exact match and fail rather than contact the source to rebuild it).
+- If no explicit path is supplied, the manifest is written as `streaming-manifest-v1.json` below the backend's Hugging Face cache directory. Write it to storage shared by all distributed ranks. Rank zero builds atomically; the remaining ranks wait and verify the same checksum.
+- The manifest stores hashed row identities and fingerprints, source row positions, dimensions, and caption-presence flags. It does not store image bytes, caption text, authentication tokens, or source-local paths. Images and captions are replayed from the deterministic stream when required, so a manifest can be validated or selected offline but does not by itself make training offline-capable.
+- Bucket, metadata, and caption caches are bound to both the manifest specification and checksum. Changing a bound, seed, revision, column, or selected rows invalidates those derived caches instead of silently resuming with different membership.
+- Set private-repository credentials with `HF_TOKEN` in the runtime environment. A token entered for the WebUI connection test is transient and is not written to the dataloader configuration or manifest.
+- On interruption, keep an atomically completed manifest and use `if-stale` or `reuse`. Incomplete, corrupt, missing, or identity-mismatched files fail validation; use `if-stale`/`always` to rebuild, or correct the configuration/path when `reuse` is intentional.
+
 ### Webshart Datasets
 
 Webshart datasets load WebDataset-style tar shards through the `webshart` package. This backend uses Webshart's logical sample metadata for aspect bucketing, so paired JSON sidecars are not treated as trainable samples.

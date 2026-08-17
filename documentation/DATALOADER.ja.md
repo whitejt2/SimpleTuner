@@ -1317,6 +1317,40 @@ Hugging Face データセットの基本的な使用例としては、データ�
 }
 ```
 
+#### 上限付きストリーミング manifest
+
+dataset 全体をローカル化せずに使うには `huggingface.streaming` を有効にします。ストリーミングは必ず有限で、`streaming_manifest_sample_limit`、`streaming_manifest_time_limit_seconds`、または両方が必要です。sample 上限は採用された画像行だけを数えます。時間上限は行間で確認され、実行中の network read は中断しません。
+
+```json
+{
+  "id": "bounded-stream",
+  "type": "huggingface",
+  "dataset_name": "user/dataset",
+  "split": "train",
+  "revision": "完全なdataset-commit-sha",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/bounded-stream/manifest.json"
+  }
+}
+```
+
+- 再現可能な選択には `revision` を commit に固定します。dataset identity、subset、split、revision、seed、上限、column、schema が fingerprint に含まれ、追従 branch では remote bytes が変わる可能性があります。
+- `if-stale` は完全一致を再利用して不一致なら再構築、`always` は再構築、`reuse` は既存の完全一致を必須とし再構築のため source に接続しません。
+- path 省略時は backend の Hugging Face cache 下の `streaming-manifest-v1.json` です。分散実行では共有 storage に置き、rank zero が atomic に作成し、他 rank が同じ checksum を検証します。
+- manifest は hash 化した identity/fingerprint、source position、dimension、caption の有無を保存します。画像 bytes、caption 本文、token、source-local path は保存しません。offline 検証はできますが、未 cache sample には stream replay が必要です。
+- bucket、metadata、caption cache は spec と checksum に結び付き、seed、上限、revision、column、選択行の変更で無効になります。
+- private repo には実行環境の `HF_TOKEN` を使います。WebUI connection test の token は一時的で永続化されません。
+- 中断後は atomic に完成した manifest を `if-stale` または `reuse` で使います。不完全、破損、欠落、不一致は拒否されるため、`if-stale`/`always` で再構築します。
+
 ### Webshart Datasets
 
 Webshart データセットは `webshart` パッケージで WebDataset 形式の tar shard を読み込みます。この backend は論理サンプル metadata を aspect bucketing に使うため、ペアになった JSON sidecar は学習サンプルとして扱われません。

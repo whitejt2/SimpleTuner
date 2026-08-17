@@ -1316,6 +1316,40 @@ Para un ejemplo básico de cómo usar un dataset de Hugging Face, configura `"ty
 }
 ```
 
+#### Manifiestos de streaming acotado
+
+Activa `huggingface.streaming` para no materializar el dataset completo. El streaming debe ser finito: configura `streaming_manifest_sample_limit`, `streaming_manifest_time_limit_seconds` o ambos. El límite de muestras cuenta filas de imagen aceptadas; las filtradas u omitidas no lo consumen. El tiempo se comprueba entre filas y no interrumpe una lectura de red ya iniciada.
+
+```json
+{
+  "id": "mi-stream-acotado",
+  "type": "huggingface",
+  "dataset_name": "usuario/dataset",
+  "split": "train",
+  "revision": "sha-completo-del-commit",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/mi-stream/manifest.json"
+  }
+}
+```
+
+- Fija `revision` a un commit para reproducir la selección. Identidad, subset, split, revisión, semilla, límites, columnas y esquema forman la huella; una rama flotante aún puede cambiar los bytes remotos.
+- Usa `if-stale` (reutiliza una coincidencia exacta o reconstruye), `always` (reconstruye) o `reuse` (exige una coincidencia existente y no contacta el origen para reconstruir).
+- Sin ruta explícita se usa `streaming-manifest-v1.json` bajo la caché Hugging Face del backend. En ejecución distribuida usa almacenamiento compartido: rank zero escribe de forma atómica y los demás verifican el mismo checksum.
+- El manifiesto guarda identidades y huellas hash, posiciones, dimensiones e indicadores de caption; no imágenes, texto de captions, tokens ni rutas locales del origen. Puede validarse offline, pero las muestras no almacenadas requieren reproducir el stream.
+- Las cachés de buckets, metadatos y captions se ligan a la especificación y checksum; cambiar semilla, límite, revisión, columna o selección las invalida.
+- Para repos privados define `HF_TOKEN` en el entorno. El token de la prueba WebUI es transitorio y no se persiste.
+- Tras una interrupción usa `if-stale` o `reuse` con un manifiesto completado atómicamente. Los archivos incompletos, corruptos, ausentes o incompatibles se rechazan; usa `if-stale`/`always` para reconstruir.
+
 ### Datasets Webshart
 
 Los datasets Webshart cargan shards tar estilo WebDataset mediante el paquete `webshart`. Este backend usa metadatos de muestra lógica para los buckets de aspecto, por lo que los sidecars JSON emparejados no se tratan como muestras entrenables.

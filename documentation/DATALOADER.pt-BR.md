@@ -1316,6 +1316,40 @@ Para um exemplo básico de como usar um dataset do Hugging Face, defina `"type":
 }
 ```
 
+#### Manifestos de streaming limitado
+
+Ative `huggingface.streaming` para não materializar o dataset inteiro. O streaming deve ser finito: configure `streaming_manifest_sample_limit`, `streaming_manifest_time_limit_seconds` ou ambos. O limite conta linhas de imagem aceitas; linhas filtradas ou ignoradas não o consomem. O tempo é verificado entre linhas e não interrompe uma leitura de rede já iniciada.
+
+```json
+{
+  "id": "meu-stream-limitado",
+  "type": "huggingface",
+  "dataset_name": "usuario/dataset",
+  "split": "train",
+  "revision": "sha-completo-do-commit",
+  "image_column": "image",
+  "caption_strategy": "huggingface",
+  "metadata_backend": "huggingface",
+  "caption_column": "caption",
+  "huggingface": {
+    "streaming": true,
+    "streaming_seed": 17,
+    "streaming_manifest_sample_limit": 10000,
+    "streaming_manifest_time_limit_seconds": 900,
+    "streaming_manifest_refresh": "if-stale",
+    "streaming_manifest_path": "cache/huggingface/meu-stream/manifest.json"
+  }
+}
+```
+
+- Fixe `revision` em um commit para reproduzir a seleção. Identidade, subset, split, revisão, seed, limites, colunas e schema formam a fingerprint; uma branch flutuante ainda pode alterar bytes remotos.
+- Use `if-stale` (reutiliza correspondência exata ou reconstrói), `always` (reconstrói) ou `reuse` (exige correspondência existente e não acessa a origem para reconstruir).
+- Sem caminho explícito, usa-se `streaming-manifest-v1.json` no cache Hugging Face do backend. Em execução distribuída use armazenamento compartilhado: rank zero grava atomicamente e os demais verificam o mesmo checksum.
+- O manifesto contém identidades/fingerprints com hash, posições, dimensões e indicadores de caption; não imagens, texto de captions, tokens nem caminhos locais da origem. Pode ser validado offline, mas samples não armazenados exigem replay do stream.
+- Caches de buckets, metadata e captions se vinculam à especificação e checksum; mudar seed, limite, revisão, coluna ou seleção os invalida.
+- Para repos privados defina `HF_TOKEN` no ambiente. O token do teste WebUI é transitório e não é persistido.
+- Após interrupção use `if-stale` ou `reuse` com um manifesto concluído atomicamente. Arquivos incompletos, corrompidos, ausentes ou incompatíveis são rejeitados; use `if-stale`/`always` para reconstruir.
+
 ### Datasets Webshart
 
 Datasets Webshart carregam shards tar no estilo WebDataset pelo pacote `webshart`. Esse backend usa metadados de amostras lógicas para bucketing de aspecto, então sidecars JSON pareados não são tratados como amostras treináveis.
