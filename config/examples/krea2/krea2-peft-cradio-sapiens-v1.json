@@ -1,0 +1,13 @@
+{
+  "model_family": "krea2",
+  "crepa_enabled": true,
+  "crepa_feature_source": "encoder",
+  "crepa_encoder": "radio:c-radio_v4-h:adaptor=siglip2-g",
+  "crepa_block_index": 8,
+  "crepa_lambda": 0.5,
+  "crepa_spatial_align": true,
+  "crepa_encoder_image_size": 512,
+  "crepa_use_backbone_features": false,
+  "crepa_self_flow": false,
+  "urepa_enabled": false
+}
