@@ -159,6 +159,24 @@ class StreamingManifest:
     def calculated_checksum(self) -> str:
         return _sha256(self._payload_without_checksum())
 
+    def validate_structure(self) -> None:
+        if self.stop_reason not in {"sample_limit", "time_limit", "source_exhausted"}:
+            raise StreamingManifestCorruptionError("streaming manifest has an invalid stop reason")
+        if self.consumed_rows < 0 or self.skipped_rows < 0 or len(self.entries) > self.consumed_rows:
+            raise StreamingManifestCorruptionError("streaming manifest row counts are invalid")
+        entry_ids = [entry.entry_id for entry in self.entries]
+        if len(entry_ids) != len(set(entry_ids)):
+            raise StreamingManifestCorruptionError("streaming manifest contains a duplicate entry id")
+        source_indices = [entry.source_row_index for entry in self.entries]
+        if source_indices != sorted(source_indices) or len(source_indices) != len(set(source_indices)):
+            raise StreamingManifestCorruptionError("streaming manifest source row indices are invalid")
+        for entry in self.entries:
+            if entry.source_row_index < 0 or entry.duplicate_ordinal < 0 or entry.width <= 0 or entry.height <= 0:
+                raise StreamingManifestCorruptionError("streaming manifest entry metadata is invalid")
+            for value in (entry.entry_id, entry.row_key, entry.row_fingerprint):
+                if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+                    raise StreamingManifestCorruptionError("streaming manifest entry hash is invalid")
+
     def with_checksum(self) -> "StreamingManifest":
         return replace(self, manifest_checksum=self.calculated_checksum())
 
@@ -197,6 +215,7 @@ class StreamingManifest:
             raise StreamingManifestCorruptionError("streaming manifest is incomplete")
         if manifest.manifest_checksum != manifest.calculated_checksum():
             raise StreamingManifestCorruptionError("streaming manifest checksum is invalid")
+        manifest.validate_structure()
         return manifest
 
     @classmethod
@@ -268,6 +287,7 @@ class StreamingManifestBuilder:
         clock: Callable[[], float] = time.monotonic,
         heartbeat: Optional[Callable[[dict[str, Any]], None]] = None,
         heartbeat_interval_seconds: float = 30.0,
+        row_filter: Optional[Callable[[Mapping[str, Any]], bool]] = None,
         accelerator: Any = None,
     ) -> None:
         self.spec = spec
@@ -278,6 +298,7 @@ class StreamingManifestBuilder:
         if heartbeat_interval_seconds <= 0:
             raise ValueError("heartbeat_interval_seconds must be positive")
         self.heartbeat_interval_seconds = float(heartbeat_interval_seconds)
+        self.row_filter = row_filter
         self.accelerator = accelerator
 
     @staticmethod
@@ -297,12 +318,16 @@ class StreamingManifestBuilder:
         return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
 
     @classmethod
-    def _row_key(cls, row: Mapping[str, Any], source_row_index: int, spec_fingerprint: str) -> str:
+    def _row_key(cls, row: Mapping[str, Any], image: Any, image_fingerprint: Optional[str]) -> Optional[str]:
         for field_name in ("id", "__key__", "key", "filename"):
             value = row.get(field_name)
             if value not in (None, ""):
                 return _sha256({"field": field_name, "value": cls._safe_value(value)})
-        return _sha256({"spec": spec_fingerprint, "source_row_index": source_row_index})
+        if isinstance(image, Mapping) and image.get("path") not in (None, ""):
+            return _sha256({"field": "image.path", "value": cls._safe_value(image.get("path"))})
+        if image_fingerprint is not None:
+            return _sha256({"field": "image.content", "value": image_fingerprint})
+        return None
 
     @staticmethod
     def _image_dimensions(image: Any, row: Mapping[str, Any]) -> Optional[tuple[int, int]]:
@@ -355,7 +380,7 @@ class StreamingManifestBuilder:
         return None
 
     @staticmethod
-    def _image_fingerprint(image: Any) -> str:
+    def _image_fingerprint(image: Any) -> Optional[str]:
         try:
             if isinstance(image, Image.Image):
                 return _sha256(image.tobytes())
@@ -378,9 +403,11 @@ class StreamingManifestBuilder:
                 return digest.hexdigest()
             if hasattr(image, "tobytes"):
                 return _sha256(image.tobytes())
+            if hasattr(image, "detach") and hasattr(image, "cpu"):
+                return _sha256(image.detach().cpu().contiguous().numpy().tobytes())
         except Exception:
             pass
-        return _sha256({"type": f"{type(image).__module__}.{type(image).__qualname__}"})
+        return None
 
     def _entry(
         self,
@@ -395,11 +422,15 @@ class StreamingManifestBuilder:
         if dimensions is None:
             return None
         width, height = dimensions
-        row_key = self._row_key(row, source_row_index, self.spec.spec_fingerprint())
+        image_fingerprint = self._image_fingerprint(image)
+        row_key = self._row_key(row, image, image_fingerprint)
+        if row_key is None:
+            raise StreamingManifestError(
+                "streaming source cannot provide a stable row identity; add an id/key/filename column or decodable image content"
+            )
         duplicate_ordinal = duplicate_counts.get(row_key, 0)
         duplicate_counts[row_key] = duplicate_ordinal + 1
         caption_present = any(row.get(column) not in (None, "", [], ()) for column in self.spec.caption_columns)
-        image_fingerprint = self._image_fingerprint(image)
         row_fingerprint = _sha256(
             {
                 "row_key": row_key,
@@ -520,6 +551,11 @@ class StreamingManifestBuilder:
                     break
                 source_row_index = consumed
                 consumed += 1
+                if self.row_filter is not None and not self.row_filter(row):
+                    skipped += 1
+                    with progress_lock:
+                        progress.update(accepted=len(entries), consumed=consumed, skipped=skipped)
+                    continue
                 entry = self._entry(row, source_row_index, duplicate_counts)
                 if entry is None:
                     skipped += 1

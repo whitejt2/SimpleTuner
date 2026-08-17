@@ -4,7 +4,7 @@ import os
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Optional, Union
+from typing import Any, BinaryIO, Dict, Mapping, Optional, Union
 
 import numpy as np
 import torch
@@ -17,11 +17,25 @@ except Exception:  # pragma: no cover - torchvision optional
 
 from simpletuner.helpers.data_backend.base import BaseDataBackend
 from simpletuner.helpers.data_backend.dataset_types import DatasetType, ensure_dataset_type
+from simpletuner.helpers.data_backend.huggingface_manifest import (
+    StreamingManifest,
+    StreamingManifestBuilder,
+    StreamingManifestError,
+    StreamingManifestSpec,
+)
 from simpletuner.helpers.image_manipulation.load import load_image, load_video
 from simpletuner.helpers.training.multi_process import should_log
 from simpletuner.helpers.training.state_tracker import StateTracker
 
 logger = logging.getLogger("HuggingfaceDatasetsBackend")
+
+
+class StreamingManifestResolutionError(StreamingManifestError):
+    """Raised when a manifest entry cannot be resolved to the exact source row."""
+
+
+class StreamingManifestOfflineError(StreamingManifestError):
+    """Raised when manifest metadata exists but source image bytes are unavailable."""
 
 
 class HuggingfaceDatasetsBackend(BaseDataBackend):
@@ -82,6 +96,8 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self.streaming_manifest_sample_limit = streaming_manifest_sample_limit
         self.streaming_manifest_time_limit_seconds = streaming_manifest_time_limit_seconds
         self.streaming_manifest_refresh = streaming_manifest_refresh
+        self.streaming_resolution_retries = 2
+        self._streaming_manifest: Optional[StreamingManifest] = None
         self.filter_func = filter_func
         self.num_proc = num_proc
         self.composite_config = composite_config
@@ -114,7 +130,20 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
 
         # First, inspect the dataset structure
         logger.info(f"Inspecting dataset {self.dataset_name}")
-        builder = load_dataset_builder(self.dataset_name, name=self.dataset_config_name, cache_dir=self.cache_dir)
+        try:
+            builder = load_dataset_builder(
+                self.dataset_name,
+                name=self.dataset_config_name,
+                revision=self.revision,
+                cache_dir=self.cache_dir,
+            )
+        except Exception as exc:
+            self._loading_dataset = False
+            if self.streaming:
+                raise StreamingManifestOfflineError(
+                    "Hugging Face streaming source dataset is unavailable; the manifest stores metadata, not image bytes."
+                ) from exc
+            raise
         logger.info(f"Dataset info: {builder.info}")
         try:
             available_splits = list(builder.info.splits.keys()) if builder.info.splits else []
@@ -159,6 +188,14 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             # Build virtual path mapping
             self._build_path_mapping()
             self._dataset_loaded = True
+        except StreamingManifestError:
+            raise
+        except Exception as exc:
+            if self.streaming:
+                raise StreamingManifestOfflineError(
+                    "Hugging Face streaming source dataset is unavailable; the manifest stores metadata, not image bytes."
+                ) from exc
+            raise
         finally:
             if not self._dataset_loaded:
                 self._dataset = None
@@ -388,6 +425,126 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self._dataset = value
         self._dataset_loaded = value is not None
 
+    def _streaming_manifest_destination(self) -> Path:
+        if self.streaming_manifest_path:
+            return Path(self.streaming_manifest_path).expanduser()
+        cache_root = Path(self.cache_dir).expanduser() if self.cache_dir else Path("cache") / "huggingface" / self.id
+        return cache_root / "streaming-manifest-v1.json"
+
+    def _streaming_manifest_spec(self) -> StreamingManifestSpec:
+        return StreamingManifestSpec(
+            dataset_name=self.dataset_name,
+            dataset_config_name=self.dataset_config_name,
+            split=self.split,
+            revision=self.revision,
+            seed=self.streaming_seed,
+            sample_limit=self.streaming_manifest_sample_limit,
+            time_limit_seconds=self.streaming_manifest_time_limit_seconds,
+            image_column=self.image_column,
+            caption_columns=("text", "caption", "prompt"),
+        )
+
+    def _streaming_manifest_heartbeat(self, event: dict[str, Any]) -> None:
+        logger.info(
+            "Streaming manifest %s: accepted=%s consumed=%s skipped=%s elapsed=%.1fs rate=%.2f rows/s",
+            event.get("event"),
+            event.get("accepted"),
+            event.get("consumed"),
+            event.get("skipped"),
+            float(event.get("elapsed", 0.0)),
+            float(event.get("rate", 0.0)),
+        )
+
+    def _ensure_streaming_manifest(self) -> StreamingManifest:
+        if not self.streaming:
+            raise RuntimeError("streaming manifest requested for a finite Hugging Face dataset")
+        if self._streaming_manifest is not None:
+            return self._streaming_manifest
+        builder = StreamingManifestBuilder(
+            self._streaming_manifest_spec(),
+            lambda _spec: self._dataset,
+            row_filter=self.filter_func,
+            heartbeat=self._streaming_manifest_heartbeat,
+            accelerator=self.accelerator,
+        )
+        destination = self._streaming_manifest_destination()
+        if self.accelerator is not None and callable(getattr(self.accelerator, "wait_for_everyone", None)):
+            manifest = builder.build_distributed(destination, refresh=self.streaming_manifest_refresh)
+        else:
+            manifest = builder.build_or_load(destination, refresh=self.streaming_manifest_refresh)
+        self._streaming_manifest = manifest
+        return manifest
+
+    def _deterministic_stream(self):
+        dataset = self._dataset
+        shuffle = getattr(dataset, "shuffle", None)
+        if not callable(shuffle):
+            raise StreamingManifestResolutionError(
+                "Hugging Face streaming source no longer supports deterministic shuffle for manifest resolution."
+            )
+        spec = self._streaming_manifest_spec()
+        return shuffle(seed=spec.seed, buffer_size=spec.shuffle_buffer_size)
+
+    def _resolve_streaming_indices(self, indices: list[int]) -> dict[int, Mapping[str, Any]]:
+        manifest = self._ensure_streaming_manifest()
+        unique_indices = list(dict.fromkeys(indices))
+        if any(index < 0 or index >= len(manifest.entries) for index in unique_indices):
+            raise StreamingManifestResolutionError("streaming manifest index is outside the bounded selection")
+        if not unique_indices:
+            return {}
+
+        expected_by_source = {
+            manifest.entries[index].source_row_index: (index, manifest.entries[index]) for index in unique_indices
+        }
+        maximum_source_index = max(expected_by_source)
+        attempts = int(self.streaming_resolution_retries) + 1
+        last_error = None
+        for _attempt in range(attempts):
+            duplicate_counts: dict[str, int] = {}
+            resolved: dict[int, Mapping[str, Any]] = {}
+            validator = StreamingManifestBuilder(
+                manifest.spec,
+                lambda _spec: (),
+                row_filter=self.filter_func,
+            )
+            try:
+                for source_row_index, source_row in enumerate(self._deterministic_stream()):
+                    if source_row_index > maximum_source_index:
+                        break
+                    if self.filter_func is not None and not self.filter_func(source_row):
+                        if source_row_index in expected_by_source:
+                            raise StreamingManifestResolutionError(
+                                "streaming manifest identity drift: a selected source row is now filtered"
+                            )
+                        continue
+                    candidate = validator._entry(source_row, source_row_index, duplicate_counts)
+                    if source_row_index not in expected_by_source:
+                        continue
+                    manifest_index, expected = expected_by_source[source_row_index]
+                    if candidate is None or (
+                        candidate.entry_id != expected.entry_id
+                        or candidate.row_fingerprint != expected.row_fingerprint
+                        or candidate.width != expected.width
+                        or candidate.height != expected.height
+                    ):
+                        raise StreamingManifestResolutionError(
+                            "streaming manifest identity drift detected; refresh the manifest for the pinned revision"
+                        )
+                    resolved[manifest_index] = source_row
+                    if len(resolved) == len(unique_indices):
+                        return resolved
+                raise StreamingManifestResolutionError(
+                    "streaming manifest identity drift: source ended before every selected row was resolved"
+                )
+            except StreamingManifestResolutionError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                continue
+        raise StreamingManifestResolutionError(
+            f"streaming manifest resolution failed after {attempts} attempts"
+        ) from last_error
+
     def _build_path_mapping(self):
         self._ensure_dataset_loaded()
         self._path_to_index.clear()
@@ -406,7 +563,11 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
                 if simple_path != virtual_path:
                     self._path_to_index[simple_path] = idx
         else:
-            logger.warning("Streaming mode enabled - path mapping will be built on demand")
+            manifest = self._ensure_streaming_manifest()
+            for idx, entry in enumerate(manifest.entries):
+                virtual_path = f"{entry.entry_id}.{self.file_extension}"
+                self._path_to_index[virtual_path] = idx
+                self._index_to_path[idx] = virtual_path
 
     def _get_index_from_path(self, filepath: str) -> Optional[int]:
         if isinstance(filepath, Path):
@@ -424,20 +585,26 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             index = int(os.path.splitext(basename)[0])
             return index
         except ValueError:
-            logger.error(f"Could not extract index from path: {filepath}")
-            raise
+            logger.debug("Could not extract a dataset index from virtual path basename")
+            return None
 
     def get_instance_representation(self) -> dict:
         return {
             "backend_type": "huggingface",
             "id": self.id,
             "dataset_name": self.dataset_name,
+            "dataset_config_name": self.dataset_config_name,
             "split": self.split,
             "revision": self.revision,
             "image_column": self.image_column,
             "cache_dir": self.cache_dir,
             "compress_cache": self.compress_cache,
             "streaming": self.streaming,
+            "streaming_seed": self.streaming_seed,
+            "streaming_manifest_path": self.streaming_manifest_path,
+            "streaming_manifest_sample_limit": self.streaming_manifest_sample_limit,
+            "streaming_manifest_time_limit_seconds": self.streaming_manifest_time_limit_seconds,
+            "streaming_manifest_refresh": self.streaming_manifest_refresh,
             # Note: filter_func is not serializable
             "filter_func_name": self.filter_func.__name__ if self.filter_func else None,
             "num_proc": self.num_proc,
@@ -465,12 +632,18 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             accelerator=None,  # Will be set by subprocess if needed
             id=representation["id"],
             dataset_name=representation["dataset_name"],
+            dataset_config_name=representation.get("dataset_config_name"),
             split=representation.get("split", "train"),
             revision=representation.get("revision"),
             image_column=representation.get("image_column", "image"),
             cache_dir=representation.get("cache_dir"),
             compress_cache=representation.get("compress_cache", False),
             streaming=representation.get("streaming", False),
+            streaming_seed=representation.get("streaming_seed", 0),
+            streaming_manifest_path=representation.get("streaming_manifest_path"),
+            streaming_manifest_sample_limit=representation.get("streaming_manifest_sample_limit"),
+            streaming_manifest_time_limit_seconds=representation.get("streaming_manifest_time_limit_seconds"),
+            streaming_manifest_refresh=representation.get("streaming_manifest_refresh", "if-stale"),
             filter_func=filter_func,  # Would need special handling
             num_proc=representation.get("num_proc", 16),
             composite_config=representation.get("composite_config", {}),
@@ -526,7 +699,9 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
 
         try:
             # Get the item from dataset
-            item = self.dataset[index]
+            item = self.get_dataset_item(index)
+            if item is None:
+                return None
             if self.dataset_type is DatasetType.VIDEO:
                 column = self.video_column
             elif self.dataset_type is DatasetType.AUDIO:
@@ -843,9 +1018,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
 
         if not self.streaming:
             return 0 <= index < len(self.dataset)
-        else:
-            # For streaming, we can't easily check bounds
-            return True
+        return 0 <= index < len(self._ensure_streaming_manifest().entries)
 
     def delete(self, filepath):
         logger.warning("Delete operations are not supported for Hugging Face datasets")
@@ -875,14 +1048,11 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
                 result.append((root, dirs, filtered_files))
             return result
 
-        if self.streaming:
-            logger.warning("Cannot list files in streaming mode")
-            return []
-
         # For HF datasets, we use a flat structure (no subdirectories)
         self._ensure_dataset_loaded()
         files = []
-        for idx in range(len(self.dataset)):
+        dataset_length = len(self._ensure_streaming_manifest().entries) if self.streaming else len(self.dataset)
+        for idx in range(dataset_length):
             virtual_path = self._index_to_path.get(idx, f"{idx}.{self.file_extension}")
             if file_extensions:
                 ext = os.path.splitext(virtual_path)[1].lower().strip(".")
@@ -935,6 +1105,29 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             return None
 
     def read_image_batch(self, filepaths: list, delete_problematic_images: bool = False) -> list:
+        if self.streaming and self.dataset_type is DatasetType.IMAGE:
+            indices = []
+            indexed_paths = []
+            for filepath in filepaths:
+                index = self._get_index_from_path(filepath)
+                if index is None:
+                    continue
+                indices.append(index)
+                indexed_paths.append((filepath, index))
+            resolved = self._resolve_streaming_indices(indices)
+            available_keys = []
+            output_images = []
+            for filepath, index in indexed_paths:
+                item = resolved.get(index)
+                sample = item.get(self.image_column) if item is not None else None
+                image = self._streaming_sample_to_image(sample)
+                if image is None:
+                    logger.warning("Unable to decode a bounded streaming image; skipping its virtual entry.")
+                    continue
+                available_keys.append(filepath)
+                output_images.append(image)
+            return available_keys, output_images
+
         output_images = []
         available_keys = []
 
@@ -948,20 +1141,54 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
 
         return (available_keys, output_images)
 
+    def _streaming_sample_to_image(self, sample: Any) -> Optional[Image.Image]:
+        try:
+            if isinstance(sample, Image.Image):
+                image = sample.copy()
+            elif isinstance(sample, np.ndarray):
+                image = Image.fromarray(sample)
+            elif isinstance(sample, (bytes, bytearray, memoryview)):
+                image = load_image(BytesIO(bytes(sample)))
+            elif isinstance(sample, Mapping):
+                raw_bytes = sample.get("bytes")
+                path = sample.get("path")
+                if isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+                    image = load_image(BytesIO(bytes(raw_bytes)))
+                elif isinstance(path, (str, Path)):
+                    image = load_image(str(path))
+                else:
+                    return None
+            else:
+                return None
+            if isinstance(self.composite_config, dict) and self.composite_config.get("enabled"):
+                image_count = int(self.composite_config.get("image_count", 1))
+                select_index = int(self.composite_config.get("select_index", 0))
+                slice_width = image.width // image_count
+                image = image.crop((select_index * slice_width, 0, (select_index + 1) * slice_width, image.height))
+            return image
+        except Exception:
+            return None
+
     def save_state(self):
         pass
 
     def get_dataset_item(self, index: int):
         self._ensure_dataset_loaded()
-        if not self.streaming and (index < 0 or index >= len(self.dataset)):
+        if self.streaming:
+            manifest = self._ensure_streaming_manifest()
+            if index < 0 or index >= len(manifest.entries):
+                logger.warning("Retrieving streaming index %s outside bounded manifest", index)
+                return None
+            return self._resolve_streaming_indices([index])[index]
+        if index < 0 or index >= len(self.dataset):
             logger.warning(f"Retrieving {index=} for {len(self.dataset)=}, returning None")
             return None
         return self.dataset[index]
 
     def __len__(self):
         if self.streaming:
-            logger.warning("Cannot get length of streaming dataset")
-            return 0
+            self._ensure_dataset_loaded()
+            return len(self._ensure_streaming_manifest().entries)
         return len(self.dataset)
 
     def write_batch(self, filepaths: list, data_list: list) -> None:

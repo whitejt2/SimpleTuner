@@ -3,6 +3,7 @@ import random
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ from simpletuner.helpers.data_backend.huggingface_manifest import (
     StreamingManifest,
     StreamingManifestBuilder,
     StreamingManifestCorruptionError,
+    StreamingManifestError,
     StreamingManifestLockError,
     StreamingManifestSpec,
 )
@@ -152,6 +154,16 @@ class StreamingManifestTests(unittest.TestCase):
         self.assertEqual(manifest.stop_reason, "source_exhausted")
         self.assertTrue(manifest.complete)
 
+    def test_source_without_stable_key_or_fingerprint_fails_preflight(self):
+        class OpaqueImage:
+            pass
+
+        rows = [{"image": OpaqueImage(), "width": 32, "height": 24, "text": "caption"}]
+        with self.assertRaisesRegex(StreamingManifestError, "stable row identity"):
+            StreamingManifestBuilder(
+                self.spec(sample_limit=1), lambda _spec: FakeIterableDataset(rows)
+            ).build_in_memory()
+
     def test_numpy_hwc_and_torch_chw_dimensions_are_interpreted_correctly(self):
         rows = [
             {"id": "hwc", "image": np.zeros((12, 18, 3), dtype=np.uint8), "text": "caption"},
@@ -220,6 +232,23 @@ class StreamingManifestTests(unittest.TestCase):
 
             destination.write_text(json.dumps({"schema_version": 999}), encoding="utf-8")
             with self.assertRaisesRegex(StreamingManifestCorruptionError, "schema"):
+                StreamingManifest.load(destination)
+
+    def test_structurally_invalid_entries_are_rejected_even_with_valid_checksum(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            destination = Path(temporary_directory) / "manifest.json"
+            manifest = StreamingManifestBuilder(
+                self.spec(sample_limit=2),
+                lambda _spec: FakeIterableDataset([image_row("one"), image_row("two")]),
+            ).build_in_memory()
+            malformed = replace(
+                manifest,
+                entries=(manifest.entries[0], manifest.entries[0]),
+                manifest_checksum="",
+            ).with_checksum()
+            malformed.write_atomic(destination)
+
+            with self.assertRaisesRegex(StreamingManifestCorruptionError, "duplicate entry"):
                 StreamingManifest.load(destination)
 
     def test_interrupted_build_removes_temp_and_does_not_replace_destination(self):
