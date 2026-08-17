@@ -612,6 +612,62 @@ class TestHuggingfaceBackendBuilder(unittest.TestCase):
         self.assertTrue(call_kwargs["auto_load"])
 
     @patch("simpletuner.helpers.data_backend.builders.huggingface.HuggingfaceDatasetsBackend")
+    def test_build_passes_bounded_streaming_fields_exactly_once(self, mock_hf_backend_class):
+        mock_hf_backend_class.return_value = Mock()
+        config = ImageBackendConfig.from_dict(
+            {
+                "id": "test_stream",
+                "type": "huggingface",
+                "dataset_name": "test/dataset",
+                "huggingface": {
+                    "dataset_config_name": "subset-a",
+                    "split": "validation",
+                    "revision": "0123456789abcdef",
+                    "streaming": True,
+                    "streaming_seed": 99,
+                    "streaming_manifest_path": "/cache/manifest.json",
+                    "streaming_manifest_sample_limit": 123,
+                    "streaming_manifest_time_limit_seconds": 45.0,
+                    "streaming_manifest_refresh": "always",
+                },
+            },
+            self.args,
+        )
+
+        self.builder.build(config)
+
+        call_kwargs = mock_hf_backend_class.call_args.kwargs
+        self.assertEqual(call_kwargs["dataset_config_name"], "subset-a")
+        self.assertEqual(call_kwargs["streaming_seed"], 99)
+        self.assertEqual(call_kwargs["streaming_manifest_path"], "/cache/manifest.json")
+        self.assertEqual(call_kwargs["streaming_manifest_sample_limit"], 123)
+        self.assertEqual(call_kwargs["streaming_manifest_time_limit_seconds"], 45.0)
+        self.assertEqual(call_kwargs["streaming_manifest_refresh"], "always")
+        for field_name in (
+            "dataset_config_name",
+            "streaming_seed",
+            "streaming_manifest_path",
+            "streaming_manifest_sample_limit",
+            "streaming_manifest_time_limit_seconds",
+            "streaming_manifest_refresh",
+        ):
+            self.assertEqual(list(call_kwargs).count(field_name), 1)
+
+    def test_streaming_builder_rejects_unbounded_config(self):
+        config = ImageBackendConfig.from_dict(
+            {
+                "id": "unbounded_stream",
+                "type": "huggingface",
+                "dataset_name": "test/dataset",
+                "huggingface": {"streaming": True},
+            },
+            self.args,
+        )
+
+        with self.assertRaisesRegex(ValueError, "finite sample/time bound or reusable manifest"):
+            self.builder.build(config)
+
+    @patch("simpletuner.helpers.data_backend.builders.huggingface.HuggingfaceDatasetsBackend")
     def test_build_assigns_default_cache_dir_when_missing(self, mock_hf_backend_class):
         """Default cache directory should be derived when none is provided."""
         mock_backend = Mock()

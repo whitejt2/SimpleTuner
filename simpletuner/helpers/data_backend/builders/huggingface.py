@@ -30,6 +30,7 @@ class HuggingfaceBackendBuilder(BaseBackendBuilder):
         is_mock_backend = hasattr(backend_cls, "_mock_children")
 
         dataset_name = getattr(config, "dataset_name", None)
+        dataset_config_name = getattr(config, "dataset_config_name", None)
         dataset_type = getattr(config, "dataset_type", "image")
         split = getattr(config, "split", "train")
         revision = getattr(config, "revision", None)
@@ -43,6 +44,13 @@ class HuggingfaceBackendBuilder(BaseBackendBuilder):
                 config.config.setdefault("huggingface", {})["cache_dir"] = str(cache_dir)
         cache_dir = str(cache_dir) if cache_dir is not None else None
         streaming = getattr(config, "huggingface_streaming", False)
+        streaming_seed = getattr(config, "huggingface_streaming_seed", 0)
+        streaming_manifest_path = getattr(config, "huggingface_streaming_manifest_path", None)
+        streaming_manifest_sample_limit = getattr(config, "huggingface_streaming_manifest_sample_limit", None)
+        streaming_manifest_time_limit_seconds = getattr(
+            config, "huggingface_streaming_manifest_time_limit_seconds", None
+        )
+        streaming_manifest_refresh = getattr(config, "huggingface_streaming_manifest_refresh", "if-stale")
         num_proc = getattr(config, "huggingface_num_proc", 16)
 
         compress_cache = self._get_compression_setting(config)
@@ -56,6 +64,7 @@ class HuggingfaceBackendBuilder(BaseBackendBuilder):
             "accelerator": self.accelerator,
             "id": config.id,
             "dataset_name": dataset_name,
+            "dataset_config_name": dataset_config_name,
             "dataset_type": dataset_type,
             "split": split,
             "revision": revision,
@@ -64,6 +73,11 @@ class HuggingfaceBackendBuilder(BaseBackendBuilder):
             "cache_dir": cache_dir,
             "compress_cache": compress_cache,
             "streaming": streaming,
+            "streaming_seed": streaming_seed,
+            "streaming_manifest_path": streaming_manifest_path,
+            "streaming_manifest_sample_limit": streaming_manifest_sample_limit,
+            "streaming_manifest_time_limit_seconds": streaming_manifest_time_limit_seconds,
+            "streaming_manifest_refresh": streaming_manifest_refresh,
             "filter_func": filter_func,
             "num_proc": num_proc,
             "composite_config": composite_config,
@@ -111,6 +125,10 @@ class HuggingfaceBackendBuilder(BaseBackendBuilder):
         dataset_name = getattr(config, "dataset_name", None)
         if not dataset_name:
             raise ValueError("dataset_name is required for HuggingFace backends.")
+
+        validate_streaming = getattr(config, "validate_huggingface_streaming_settings", None)
+        if callable(validate_streaming):
+            validate_streaming()
 
         if not getattr(config, "has_huggingface_block", False):
             logger.debug(

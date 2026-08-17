@@ -621,6 +621,133 @@ class TestImageBackendConfig(unittest.TestCase):
 
         self.assertIn("caption_strategy must be set to 'huggingface'", str(context.exception))
 
+    def test_huggingface_bounded_streaming_config_round_trip(self):
+        backend_dict = {
+            "id": "streaming_images",
+            "type": "huggingface",
+            "dataset_name": "example/images",
+            "caption_strategy": "huggingface",
+            "metadata_backend": "huggingface",
+            "huggingface": {
+                "dataset_config_name": "large",
+                "split": "train",
+                "revision": "0123456789abcdef",
+                "streaming": True,
+                "streaming_seed": 1729,
+                "streaming_manifest_path": "/cache/manifests/images-v1.json",
+                "streaming_manifest_sample_limit": 2500,
+                "streaming_manifest_time_limit_seconds": 90.5,
+                "streaming_manifest_refresh": "if-stale",
+            },
+        }
+
+        config = ImageBackendConfig.from_dict(backend_dict, self.args)
+        config.apply_defaults(self.args)
+        config.validate(self.args)
+        serialized = config.to_dict()["config"]
+        output = serialized["huggingface"]
+
+        self.assertEqual(config.dataset_config_name, "large")
+        self.assertEqual(config.huggingface_streaming_seed, 1729)
+        self.assertEqual(config.huggingface_streaming_manifest_sample_limit, 2500)
+        self.assertEqual(config.huggingface_streaming_manifest_time_limit_seconds, 90.5)
+        self.assertEqual(config.huggingface_streaming_manifest_refresh, "if-stale")
+        self.assertEqual(serialized["split"], "train")
+        self.assertEqual(serialized["revision"], "0123456789abcdef")
+        self.assertEqual(
+            output,
+            {
+                "dataset_config_name": "large",
+                "streaming": True,
+                "streaming_seed": 1729,
+                "streaming_manifest_path": "/cache/manifests/images-v1.json",
+                "streaming_manifest_sample_limit": 2500,
+                "streaming_manifest_time_limit_seconds": 90.5,
+                "streaming_manifest_refresh": "if-stale",
+            },
+        )
+
+    def test_huggingface_streaming_requires_bound_or_reusable_manifest(self):
+        config = ImageBackendConfig.from_dict(
+            {
+                "id": "unbounded_stream",
+                "type": "huggingface",
+                "dataset_name": "example/images",
+                "caption_strategy": "huggingface",
+                "metadata_backend": "huggingface",
+                "huggingface": {"streaming": True},
+            },
+            self.args,
+        )
+        config.apply_defaults(self.args)
+
+        with self.assertRaisesRegex(ValueError, "finite sample/time bound or reusable manifest"):
+            config.validate(self.args)
+
+    def test_huggingface_streaming_accepts_explicit_reusable_manifest_without_build_bound(self):
+        config = ImageBackendConfig.from_dict(
+            {
+                "id": "bounded_stream",
+                "type": "huggingface",
+                "dataset_name": "example/images",
+                "caption_strategy": "huggingface",
+                "metadata_backend": "huggingface",
+                "huggingface": {
+                    "streaming": True,
+                    "streaming_manifest_path": "/cache/manifests/existing.json",
+                    "streaming_manifest_refresh": "reuse",
+                },
+            },
+            self.args,
+        )
+        config.apply_defaults(self.args)
+
+        config.validate(self.args)
+
+    def test_huggingface_streaming_rejects_invalid_bounds_seed_and_refresh(self):
+        invalid_fields = {
+            "streaming_manifest_sample_limit": (True, 0, -1, 1.5, "10"),
+            "streaming_manifest_time_limit_seconds": (True, 0, -0.1, "30"),
+            "streaming_seed": (True, -1, 1.5, "7"),
+            "streaming_manifest_refresh": ("", "sometimes", True),
+        }
+        for field_name, values in invalid_fields.items():
+            for value in values:
+                with self.subTest(field=field_name, value=value):
+                    config = ImageBackendConfig.from_dict(
+                        {
+                            "id": "invalid_stream",
+                            "type": "huggingface",
+                            "dataset_name": "example/images",
+                            "caption_strategy": "huggingface",
+                            "metadata_backend": "huggingface",
+                            "huggingface": {
+                                "streaming": True,
+                                "streaming_manifest_sample_limit": 10,
+                                field_name: value,
+                            },
+                        },
+                        self.args,
+                    )
+                    config.apply_defaults(self.args)
+                    with self.assertRaisesRegex(ValueError, field_name):
+                        config.validate(self.args)
+
+    def test_huggingface_non_streaming_serialization_remains_backward_compatible(self):
+        backend_dict = {
+            "id": "finite_hf",
+            "type": "huggingface",
+            "dataset_name": "example/images",
+            "caption_strategy": "huggingface",
+            "metadata_backend": "huggingface",
+            "huggingface": {"cache_dir": "/cache/hf"},
+        }
+
+        output = ImageBackendConfig.from_dict(backend_dict, self.args).to_dict()["config"]
+
+        self.assertEqual(output["huggingface"], {"cache_dir": "/cache/hf"})
+        self.assertNotIn("dataset_config_name", output)
+
     def test_validate_controlnet_without_conditioning(self):
         """Test validation fails with ControlNet enabled but no conditioning"""
         backend_dict = {"id": "image_test", "type": "local", "dataset_type": "image"}

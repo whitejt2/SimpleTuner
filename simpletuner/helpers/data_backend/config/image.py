@@ -38,12 +38,18 @@ class ImageBackendConfig(BaseBackendConfig):
     aws_max_pool_connections: Optional[int] = None
 
     dataset_name: Optional[str] = None
+    dataset_config_name: Optional[str] = None
     split: Optional[str] = "train"
     revision: Optional[str] = None
     image_column: Optional[str] = "image"
     video_column: Optional[str] = "video"
     huggingface_cache_dir: Optional[str] = None
     huggingface_streaming: Optional[bool] = None
+    huggingface_streaming_seed: Optional[int] = None
+    huggingface_streaming_manifest_path: Optional[str] = None
+    huggingface_streaming_manifest_sample_limit: Optional[int] = None
+    huggingface_streaming_manifest_time_limit_seconds: Optional[float] = None
+    huggingface_streaming_manifest_refresh: Optional[str] = None
     huggingface_num_proc: Optional[int] = None
     huggingface_composite_config: Optional[Dict[str, Any]] = None
     has_huggingface_block: bool = False
@@ -168,12 +174,39 @@ class ImageBackendConfig(BaseBackendConfig):
             config.has_huggingface_block = "huggingface" in backend_dict
             hf_block = backend_dict.get("huggingface", {})
             config.dataset_name = backend_dict.get("dataset_name", hf_block.get("dataset_name"))
+            config.dataset_config_name = backend_dict.get(
+                "dataset_config_name",
+                hf_block.get("dataset_config_name", hf_block.get("config_name", hf_block.get("subset"))),
+            )
             config.split = backend_dict.get("split", hf_block.get("split", "train"))
             config.revision = backend_dict.get("revision", hf_block.get("revision"))
             config.image_column = backend_dict.get("image_column", hf_block.get("image_column", "image"))
             config.video_column = backend_dict.get("video_column", hf_block.get("video_column", "video"))
             config.huggingface_cache_dir = hf_block.get("cache_dir", backend_dict.get("cache_dir"))
-            config.huggingface_streaming = hf_block.get("streaming", backend_dict.get("streaming"))
+            streaming = hf_block.get("streaming", backend_dict.get("streaming"))
+            if isinstance(streaming, str):
+                normalized = streaming.strip().lower()
+                if normalized in {"true", "1", "yes", "on"}:
+                    streaming = True
+                elif normalized in {"false", "0", "no", "off", ""}:
+                    streaming = False
+            config.huggingface_streaming = streaming
+            config.huggingface_streaming_seed = hf_block.get(
+                "streaming_seed", backend_dict.get("streaming_seed")
+            )
+            config.huggingface_streaming_manifest_path = hf_block.get(
+                "streaming_manifest_path", backend_dict.get("streaming_manifest_path")
+            )
+            config.huggingface_streaming_manifest_sample_limit = hf_block.get(
+                "streaming_manifest_sample_limit", backend_dict.get("streaming_manifest_sample_limit")
+            )
+            config.huggingface_streaming_manifest_time_limit_seconds = hf_block.get(
+                "streaming_manifest_time_limit_seconds",
+                backend_dict.get("streaming_manifest_time_limit_seconds"),
+            )
+            config.huggingface_streaming_manifest_refresh = hf_block.get(
+                "streaming_manifest_refresh", backend_dict.get("streaming_manifest_refresh")
+            )
             config.huggingface_num_proc = hf_block.get("num_proc", backend_dict.get("num_proc"))
             config.huggingface_composite_config = hf_block.get("composite_image_config")
             config.huggingface_auto_load = hf_block.get("auto_load", backend_dict.get("auto_load"))
@@ -317,6 +350,11 @@ class ImageBackendConfig(BaseBackendConfig):
                 self.metadata_backend = "huggingface"
             if self.caption_strategy is None:
                 self.caption_strategy = "huggingface"
+            if self.huggingface_streaming:
+                if self.huggingface_streaming_seed is None:
+                    self.huggingface_streaming_seed = 0
+                if self.huggingface_streaming_manifest_refresh is None:
+                    self.huggingface_streaming_manifest_refresh = "if-stale"
         elif self.backend_type == "webshart":
             if self.metadata_backend is None:
                 self.metadata_backend = "webshart"
@@ -364,6 +402,7 @@ class ImageBackendConfig(BaseBackendConfig):
         )
 
         self._validate_backend_specific_settings()
+        self.validate_huggingface_streaming_settings()
 
         if self.dataset_type == DatasetType.VIDEO:
             self._validate_video_settings(args)
@@ -400,6 +439,50 @@ class ImageBackendConfig(BaseBackendConfig):
         validators.validate_webshart_backend_settings(
             self.backend_type, self.metadata_backend, self.caption_strategy, self.id
         )
+
+    def validate_huggingface_streaming_settings(self) -> None:
+        if self.backend_type != "huggingface" or not self.huggingface_streaming:
+            return
+
+        sample_limit = self.huggingface_streaming_manifest_sample_limit
+        if sample_limit is not None and (isinstance(sample_limit, bool) or not isinstance(sample_limit, int) or sample_limit <= 0):
+            raise ValueError(
+                f"(id={self.id}) streaming_manifest_sample_limit must be a positive integer."
+            )
+
+        time_limit = self.huggingface_streaming_manifest_time_limit_seconds
+        if time_limit is not None and (
+            isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)) or time_limit <= 0
+        ):
+            raise ValueError(
+                f"(id={self.id}) streaming_manifest_time_limit_seconds must be a positive number."
+            )
+
+        seed = self.huggingface_streaming_seed
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError(f"(id={self.id}) streaming_seed must be a non-negative integer.")
+
+        refresh = self.huggingface_streaming_manifest_refresh
+        if not isinstance(refresh, str) or refresh not in {"reuse", "if-stale", "always"}:
+            raise ValueError(
+                f"(id={self.id}) streaming_manifest_refresh must be one of: reuse, if-stale, always."
+            )
+
+        manifest_path = self.huggingface_streaming_manifest_path
+        if manifest_path is not None and (not isinstance(manifest_path, str) or not manifest_path.strip()):
+            raise ValueError(f"(id={self.id}) streaming_manifest_path must be a non-empty path string.")
+
+        has_bound = sample_limit is not None or time_limit is not None
+        can_only_reuse = bool(manifest_path) and refresh == "reuse"
+        if not has_bound and not can_only_reuse:
+            raise ValueError(
+                f"(id={self.id}) Hugging Face streaming requires a finite sample/time bound or reusable manifest."
+            )
+
+        if self.dataset_config_name is not None and (
+            not isinstance(self.dataset_config_name, str) or not self.dataset_config_name.strip()
+        ):
+            raise ValueError(f"(id={self.id}) dataset_config_name must be a non-empty string when provided.")
 
     def _validate_video_settings(self, args: Dict[str, Any]) -> None:
         if not self.video:
@@ -528,10 +611,24 @@ class ImageBackendConfig(BaseBackendConfig):
             config["image_column"] = self.image_column
             config["video_column"] = self.video_column
             hf_config = config.setdefault("huggingface", {})
+            if self.dataset_config_name is not None:
+                hf_config["dataset_config_name"] = self.dataset_config_name
             if self.huggingface_cache_dir is not None:
                 hf_config["cache_dir"] = self.huggingface_cache_dir
             if self.huggingface_streaming is not None:
                 hf_config["streaming"] = self.huggingface_streaming
+            if self.huggingface_streaming_seed is not None:
+                hf_config["streaming_seed"] = self.huggingface_streaming_seed
+            if self.huggingface_streaming_manifest_path is not None:
+                hf_config["streaming_manifest_path"] = self.huggingface_streaming_manifest_path
+            if self.huggingface_streaming_manifest_sample_limit is not None:
+                hf_config["streaming_manifest_sample_limit"] = self.huggingface_streaming_manifest_sample_limit
+            if self.huggingface_streaming_manifest_time_limit_seconds is not None:
+                hf_config["streaming_manifest_time_limit_seconds"] = (
+                    self.huggingface_streaming_manifest_time_limit_seconds
+                )
+            if self.huggingface_streaming_manifest_refresh is not None:
+                hf_config["streaming_manifest_refresh"] = self.huggingface_streaming_manifest_refresh
             if self.huggingface_num_proc is not None:
                 hf_config["num_proc"] = self.huggingface_num_proc
             if self.huggingface_composite_config is not None:

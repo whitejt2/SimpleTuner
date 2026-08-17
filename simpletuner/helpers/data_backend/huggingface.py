@@ -36,6 +36,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         accelerator,
         id: str,
         dataset_name: str,
+        dataset_config_name: str = None,
         split: str = "train",
         revision: str = None,
         image_column: str = "image",
@@ -44,6 +45,11 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         cache_dir: Optional[str] = None,
         compress_cache: bool = False,
         streaming: bool = False,
+        streaming_seed: int = 0,
+        streaming_manifest_path: Optional[str] = None,
+        streaming_manifest_sample_limit: Optional[int] = None,
+        streaming_manifest_time_limit_seconds: Optional[float] = None,
+        streaming_manifest_refresh: str = "if-stale",
         filter_func: Optional[callable] = None,
         num_proc: int = 16,
         composite_config: dict = {},
@@ -54,6 +60,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self.type = "huggingface"
         self.accelerator = accelerator
         self.dataset_name = dataset_name
+        self.dataset_config_name = dataset_config_name
         self.dataset_type = ensure_dataset_type(dataset_type, default=DatasetType.IMAGE)
         if self.dataset_type is DatasetType.VIDEO:
             default_extension = "mp4"
@@ -70,6 +77,11 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self.cache_dir = cache_dir
         self.compress_cache = compress_cache
         self.streaming = streaming
+        self.streaming_seed = streaming_seed
+        self.streaming_manifest_path = streaming_manifest_path
+        self.streaming_manifest_sample_limit = streaming_manifest_sample_limit
+        self.streaming_manifest_time_limit_seconds = streaming_manifest_time_limit_seconds
+        self.streaming_manifest_refresh = streaming_manifest_refresh
         self.filter_func = filter_func
         self.num_proc = num_proc
         self.composite_config = composite_config
@@ -102,7 +114,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
 
         # First, inspect the dataset structure
         logger.info(f"Inspecting dataset {self.dataset_name}")
-        builder = load_dataset_builder(self.dataset_name, cache_dir=self.cache_dir)
+        builder = load_dataset_builder(self.dataset_name, name=self.dataset_config_name, cache_dir=self.cache_dir)
         logger.info(f"Dataset info: {builder.info}")
         try:
             available_splits = list(builder.info.splits.keys()) if builder.info.splits else []
@@ -116,6 +128,7 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         try:
             self.dataset = load_dataset(
                 self.dataset_name,
+                name=self.dataset_config_name,
                 split=self.split,
                 revision=self.revision,
                 cache_dir=self.cache_dir,
