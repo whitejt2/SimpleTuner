@@ -10,6 +10,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from simpletuner.helpers.data_backend.base import BaseDataBackend
+from simpletuner.helpers.data_backend.dataset_types import DatasetType
 from simpletuner.helpers.image_manipulation.training_sample import TrainingSample
 from simpletuner.helpers.metadata.backends.base import MetadataBackend
 from simpletuner.helpers.multiaspect.image import MultiaspectImage
@@ -159,13 +160,55 @@ class HuggingfaceMetadataBackend(MetadataBackend):
             try:
                 raw = self.data_backend.read(captions_cache_file)
                 if raw:
-                    captions = json.loads(raw)
-                    logger.info(f"Loaded {len(captions)} captions from cache file {captions_cache_file}")
-                    return captions
+                    cached = json.loads(raw)
+                    if getattr(self.data_backend, "streaming", False):
+                        if (
+                            isinstance(cached, dict)
+                            and cached.get("streaming_manifest_identity") == self._streaming_manifest_identity()
+                            and isinstance(cached.get("captions"), dict)
+                        ):
+                            captions = cached["captions"]
+                            logger.info(f"Loaded {len(captions)} captions from cache file {captions_cache_file}")
+                            return captions
+                    elif isinstance(cached, dict):
+                        logger.info(f"Loaded {len(cached)} captions from cache file {captions_cache_file}")
+                        return cached
             except Exception as e:
                 logger.warning(f"Error loading caption cache, will regenerate: {e}")
         logger.info("Extracting captions from Hugging Face dataset...")
         indices = self._limited_dataset_indices()
+
+        if getattr(self.data_backend, "streaming", False):
+            resolved = self.data_backend.get_dataset_items(indices)
+            captions = {}
+            for idx in tqdm(
+                indices,
+                desc="Extracting captions",
+                total=len(indices),
+                ncols=100,
+                mininterval=0.5,
+                ascii=True,
+                position=int(os.environ.get("RANK", 0)),
+            ):
+                item = resolved.get(idx)
+                if item is None:
+                    continue
+                if self.quality_filter and self.quality_column in item:
+                    if not self._passes_quality_filter(item[self.quality_column]):
+                        continue
+                caption = self._extract_caption_from_item(item)
+                if caption:
+                    captions[self.data_backend.get_virtual_path(idx)] = caption
+            cache_payload = {
+                "streaming_manifest_identity": self._streaming_manifest_identity(),
+                "captions": captions,
+            }
+            try:
+                self.data_backend.write(captions_cache_file, json.dumps(cache_payload))
+                logger.info(f"Saved {len(captions)} captions to cache file {captions_cache_file}")
+            except Exception as e:
+                logger.warning(f"Error saving caption cache: {e}")
+            return captions
 
         def process_item(idx):
             item = self.data_backend.dataset[idx]
@@ -207,6 +250,11 @@ class HuggingfaceMetadataBackend(MetadataBackend):
         return captions
 
     def _limited_dataset_indices(self) -> List[int]:
+        if getattr(self.data_backend, "streaming", False):
+            manifest = self.data_backend.get_streaming_manifest()
+            indexed_paths = [(index, self.data_backend.get_virtual_path(index)) for index in range(len(manifest.entries))]
+            limited_paths = set(self._apply_max_num_samples_limit([path for _, path in indexed_paths]))
+            return [index for index, path in indexed_paths if path in limited_paths]
         total_items = len(self.data_backend.dataset)
         all_files = [f"{idx}.{self.file_extension}" for idx in range(total_items)]
         limited_files = self._apply_max_num_samples_limit(all_files)
@@ -288,6 +336,7 @@ class HuggingfaceMetadataBackend(MetadataBackend):
             return item.get(key_path)
 
     def reload_cache(self, set_config: bool = True):
+        self._streaming_cache_stale = False
         if self.data_backend.exists(self.cache_file):
             try:
                 cache_data_raw = self.data_backend.read(self.cache_file)
@@ -296,10 +345,19 @@ class HuggingfaceMetadataBackend(MetadataBackend):
             except Exception as e:
                 logger.warning(f"Error loading aspect ratio bucket cache, creating new one: {e}")
                 cache_data = {}
-            # Coerce bucket keys from strings to floats (JSON serialization converts float keys to strings)
             loaded_indices = cache_data.get("aspect_ratio_bucket_indices", {})
+            cache_is_compatible = True
+            if getattr(self.data_backend, "streaming", False):
+                cached_identity = cache_data.get("streaming_manifest_identity")
+                current_identity = self._streaming_manifest_identity()
+                if cached_identity != current_identity:
+                    logger.info("Streaming manifest identity changed; invalidating cached buckets and metadata.")
+                    loaded_indices = {}
+                    self._streaming_cache_stale = True
+                    cache_is_compatible = False
+            # Coerce bucket keys from strings to floats (JSON serialization converts float keys to strings)
             self.aspect_ratio_bucket_indices = _coerce_bucket_keys_to_float(loaded_indices)
-            if set_config:
+            if set_config and cache_is_compatible:
                 self.config = cache_data.get("config", {})
                 if self.config != {}:
                     logger.debug(f"Setting config to {self.config}")
@@ -308,7 +366,7 @@ class HuggingfaceMetadataBackend(MetadataBackend):
                         config=self.config,
                     )
             # Load filtering statistics if present
-            self.filtering_statistics = cache_data.get("filtering_statistics")
+            self.filtering_statistics = cache_data.get("filtering_statistics") if cache_is_compatible else None
         else:
             logger.debug("No cache file found, starting fresh.")
 
@@ -329,11 +387,14 @@ class HuggingfaceMetadataBackend(MetadataBackend):
             "config": StateTracker.get_data_backend_config(data_backend_id=self.data_backend.id),
             "aspect_ratio_bucket_indices": aspect_ratio_bucket_indices_str,
         }
+        if getattr(self.data_backend, "streaming", False):
+            cache_data["streaming_manifest_identity"] = self._streaming_manifest_identity()
         # Include filtering statistics if available
         if self.filtering_statistics is not None:
             cache_data["filtering_statistics"] = self.filtering_statistics
         cache_data_str = json.dumps(cache_data)
         self.data_backend.write(self.cache_file, cache_data_str)
+        self._streaming_cache_stale = False
         logger.debug("Aspect ratio cache saved.")
 
     def save_image_metadata(self):
@@ -341,7 +402,13 @@ class HuggingfaceMetadataBackend(MetadataBackend):
         if not str(self.metadata_file).endswith(".json"):
             full_metadata_path = f"{self.metadata_file}_{self.id}.json"
 
-        self.data_backend.write(full_metadata_path, json.dumps(self.image_metadata))
+        payload: Dict[str, Any] = self.image_metadata
+        if getattr(self.data_backend, "streaming", False):
+            payload = {
+                "streaming_manifest_identity": self._streaming_manifest_identity(),
+                "image_metadata": self.image_metadata,
+            }
+        self.data_backend.write(full_metadata_path, json.dumps(payload))
         logger.debug(f"Metadata file saved to {full_metadata_path}")
 
     def load_image_metadata(self):
@@ -352,11 +419,25 @@ class HuggingfaceMetadataBackend(MetadataBackend):
         self.image_metadata = {}
         self.image_metadata_loaded = False
 
+        if getattr(self.data_backend, "streaming", False) and getattr(self, "_streaming_cache_stale", False):
+            logger.info("Skipping image metadata from a different streaming manifest.")
+            return
+
         if self.data_backend.exists(full_metadata_path):
             try:
                 raw = self.data_backend.read(full_metadata_path)
                 if raw:
-                    self.image_metadata = json.loads(raw)
+                    loaded = json.loads(raw)
+                    if getattr(self.data_backend, "streaming", False):
+                        if (
+                            not isinstance(loaded, dict)
+                            or loaded.get("streaming_manifest_identity") != self._streaming_manifest_identity()
+                            or not isinstance(loaded.get("image_metadata"), dict)
+                        ):
+                            logger.info("Ignoring image metadata from a different streaming manifest.")
+                            return
+                        loaded = loaded["image_metadata"]
+                    self.image_metadata = loaded
                     self.image_metadata_loaded = True
                     logger.info(f"Loaded {len(self.image_metadata)} metadata entries from {full_metadata_path}")
                 else:
@@ -514,6 +595,12 @@ class HuggingfaceMetadataBackend(MetadataBackend):
                     metadata["original_size"] = (segment_width, h)
                 else:
                     metadata["original_size"] = (w, h)
+            elif hasattr(image, "size"):
+                try:
+                    width, height = image.size
+                    metadata["original_size"] = (int(width), int(height))
+                except (TypeError, ValueError):
+                    pass
 
         if self.width_column and self.height_column:
             if self.width_column in item and self.height_column in item:
@@ -533,7 +620,157 @@ class HuggingfaceMetadataBackend(MetadataBackend):
         if self.fps_column and self.fps_column in item:
             metadata["fps"] = float(item[self.fps_column])
 
+        if "original_size" not in metadata:
+            probe_dimensions = getattr(self.data_backend, "get_image_dimensions_from_item", None)
+            if callable(probe_dimensions):
+                dimensions = probe_dimensions(item)
+                if dimensions is not None:
+                    metadata["original_size"] = tuple(int(value) for value in dimensions)
+
         return metadata
+
+    def _streaming_manifest_identity(self) -> Dict[str, Any]:
+        manifest = self.data_backend.get_streaming_manifest()
+        return {
+            "schema_version": manifest.schema_version,
+            "spec_fingerprint": manifest.spec_fingerprint,
+            "manifest_checksum": manifest.manifest_checksum,
+        }
+
+    def _streaming_entry_metadata(self, index: int, entry: Any) -> Dict[str, Any]:
+        try:
+            width, height = int(entry.width), int(entry.height)
+        except (TypeError, ValueError, AttributeError):
+            width, height = 0, 0
+        if width > 0 and height > 0:
+            return {"original_size": (width, height)}
+
+        # Older or externally generated manifests may not have usable dimensions.
+        # Probe only the selected manifest row; this remains bounded by manifest size.
+        item = self.data_backend.get_dataset_item(index)
+        if item is None:
+            return {}
+        return self._get_image_metadata_from_item(item)
+
+    def _process_streaming_manifest_entry(
+        self,
+        index: int,
+        entry: Any,
+        virtual_path: str,
+        bucket_updates: Dict,
+        metadata_updates: Dict,
+        statistics: Dict,
+    ) -> None:
+        sample_metadata = self._streaming_entry_metadata(index, entry)
+        if "original_size" not in sample_metadata:
+            statistics["skipped"]["metadata_missing"] += 1
+            return
+        if not self.meets_resolution_requirements(image_metadata=sample_metadata):
+            statistics["skipped"]["too_small"] += 1
+            return
+
+        training_sample = TrainingSample(
+            image=None,
+            data_backend_id=self.id,
+            image_metadata=sample_metadata,
+            image_path=virtual_path,
+        )
+        prepared_sample = training_sample.prepare()
+        aspect_ratio = float(prepared_sample.aspect_ratio)
+        sample_metadata.update(
+            {
+                "aspect_ratio": aspect_ratio,
+                "intermediary_size": prepared_sample.intermediary_size,
+                "crop_coordinates": prepared_sample.crop_coordinates,
+                "target_size": prepared_sample.target_size,
+            }
+        )
+        bucket_key = round(aspect_ratio, 2)
+        bucket_updates.setdefault(bucket_key, []).append(virtual_path)
+        metadata_updates[virtual_path] = sample_metadata
+        statistics["total_processed"] += 1
+
+    def _compute_streaming_aspect_ratio_bucket_indices(
+        self, ignore_existing_cache: bool = False, progress_callback=None
+    ) -> None:
+        if self.dataset_type not in {"image", DatasetType.IMAGE}:
+            raise ValueError("Bounded Hugging Face streaming currently supports image datasets only.")
+
+        manifest = self.data_backend.get_streaming_manifest()
+        indexed_paths = [(index, self.data_backend.get_virtual_path(index)) for index in range(len(manifest.entries))]
+        limited_paths = set(self._apply_max_num_samples_limit([path for _, path in indexed_paths]))
+        indexed_paths = [(index, path) for index, path in indexed_paths if path in limited_paths]
+
+        statistics = {
+            "total_processed": 0,
+            "skipped": {
+                "already_exists": 0,
+                "quality": 0,
+                "metadata_missing": 0,
+                "not_found": 0,
+                "too_small": 0,
+                "too_few_frames": 0,
+                "too_many_frames": 0,
+                "error": 0,
+            },
+        }
+        if ignore_existing_cache:
+            self.aspect_ratio_bucket_indices = {}
+            self.image_metadata = {}
+            existing_files = set()
+        else:
+            self.reload_cache()
+            self.load_image_metadata()
+            existing_files = (
+                set().union(*self.aspect_ratio_bucket_indices.values()) if self.aspect_ratio_bucket_indices else set()
+            )
+            statistics["skipped"]["already_exists"] = len(existing_files)
+
+        bucket_updates: Dict[Any, List[str]] = {}
+        metadata_updates: Dict[str, Dict[str, Any]] = {}
+        total = len(indexed_paths)
+        last_save_time = time.time()
+        for progress_index, (index, virtual_path) in enumerate(indexed_paths, start=1):
+            if progress_callback is not None:
+                progress_callback(progress_index, total)
+            if virtual_path in existing_files:
+                continue
+            try:
+                self._process_streaming_manifest_entry(
+                    index,
+                    manifest.entries[index],
+                    virtual_path,
+                    bucket_updates,
+                    metadata_updates,
+                    statistics,
+                )
+            except Exception:
+                logger.error("Error bucketing streaming manifest entry %s", virtual_path)
+                logger.error(traceback.format_exc())
+                statistics["skipped"]["error"] += 1
+
+            if time.time() - last_save_time >= self.metadata_update_interval:
+                for key, paths in bucket_updates.items():
+                    self.aspect_ratio_bucket_indices.setdefault(key, []).extend(paths)
+                bucket_updates = {}
+                for path, metadata in metadata_updates.items():
+                    self.set_metadata_by_filepath(path, metadata, update_json=False)
+                metadata_updates = {}
+                self.save_cache(enforce_constraints=False)
+                self.save_image_metadata()
+                last_save_time = time.time()
+
+        for key, paths in bucket_updates.items():
+            self.aspect_ratio_bucket_indices.setdefault(key, []).extend(paths)
+        for path, metadata in metadata_updates.items():
+            self.set_metadata_by_filepath(path, metadata, update_json=False)
+
+        self.filtering_statistics = statistics
+        self.save_image_metadata()
+        self.save_cache(enforce_constraints=True)
+        if self.bucket_report:
+            self.bucket_report.update_statistics(statistics)
+            self.bucket_report.record_bucket_snapshot("post_refresh", self.aspect_ratio_bucket_indices)
 
     def _process_for_bucket(
         self,
@@ -730,10 +967,11 @@ class HuggingfaceMetadataBackend(MetadataBackend):
     def compute_aspect_ratio_bucket_indices(self, ignore_existing_cache: bool = False, progress_callback=None):
         logger.info("Building aspect ratio buckets from Hugging Face dataset...")
 
-        # for HF datasets, we process all items
         if hasattr(self.data_backend, "streaming") and self.data_backend.streaming:
-            logger.warning("Cannot build aspect ratio buckets in streaming mode")
-            return
+            return self._compute_streaming_aspect_ratio_bucket_indices(
+                ignore_existing_cache=ignore_existing_cache,
+                progress_callback=progress_callback,
+            )
 
         is_composite = self.composite_config.get("enabled", False)
         select_index = self.composite_config.get("select_index", None)

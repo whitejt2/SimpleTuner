@@ -475,6 +475,26 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
         self._streaming_manifest = manifest
         return manifest
 
+    def get_streaming_manifest(self) -> StreamingManifest:
+        """Return the verified bounded manifest used by this streaming backend."""
+        return self._ensure_streaming_manifest()
+
+    def get_image_dimensions_from_item(self, item: Mapping[str, Any]) -> Optional[tuple[int, int]]:
+        """Probe image dimensions with the same bounded decoder used during manifest construction."""
+        return StreamingManifestBuilder._image_dimensions(item.get(self.image_column), item)
+
+    def get_virtual_path(self, index: int) -> str:
+        """Return the stable virtual path for a finite or manifest-backed row."""
+        self._ensure_dataset_loaded()
+        if self.streaming:
+            manifest = self._ensure_streaming_manifest()
+            if index < 0 or index >= len(manifest.entries):
+                raise IndexError("streaming manifest index is outside the bounded selection")
+            return self._index_to_path.get(index, f"{manifest.entries[index].entry_id}.{self.file_extension}")
+        if index < 0 or index >= len(self.dataset):
+            raise IndexError("Hugging Face dataset index is outside the finite selection")
+        return self._index_to_path.get(index, f"{index}.{self.file_extension}")
+
     def _deterministic_stream(self):
         dataset = self._dataset
         shuffle = getattr(dataset, "shuffle", None)
@@ -1184,6 +1204,13 @@ class HuggingfaceDatasetsBackend(BaseDataBackend):
             logger.warning(f"Retrieving {index=} for {len(self.dataset)=}, returning None")
             return None
         return self.dataset[index]
+
+    def get_dataset_items(self, indices: list[int]) -> dict[int, Mapping[str, Any]]:
+        """Resolve multiple rows with one deterministic streaming pass when possible."""
+        self._ensure_dataset_loaded()
+        if self.streaming:
+            return self._resolve_streaming_indices(indices)
+        return {index: self.dataset[index] for index in dict.fromkeys(indices)}
 
     def __len__(self):
         if self.streaming:

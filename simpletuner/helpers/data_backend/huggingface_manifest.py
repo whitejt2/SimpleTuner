@@ -171,7 +171,13 @@ class StreamingManifest:
         if source_indices != sorted(source_indices) or len(source_indices) != len(set(source_indices)):
             raise StreamingManifestCorruptionError("streaming manifest source row indices are invalid")
         for entry in self.entries:
-            if entry.source_row_index < 0 or entry.duplicate_ordinal < 0 or entry.width <= 0 or entry.height <= 0:
+            dimensions_are_known = entry.width > 0 and entry.height > 0
+            dimensions_are_deferred = entry.width == 0 and entry.height == 0
+            if (
+                entry.source_row_index < 0
+                or entry.duplicate_ordinal < 0
+                or not (dimensions_are_known or dimensions_are_deferred)
+            ):
                 raise StreamingManifestCorruptionError("streaming manifest entry metadata is invalid")
             for value in (entry.entry_id, entry.row_key, entry.row_fingerprint):
                 if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
@@ -418,10 +424,10 @@ class StreamingManifestBuilder:
         if not isinstance(row, Mapping):
             return None
         image = row.get(self.spec.image_column)
-        dimensions = self._image_dimensions(image, row)
-        if dimensions is None:
+        if image is None:
             return None
-        width, height = dimensions
+        dimensions = self._image_dimensions(image, row)
+        width, height = dimensions if dimensions is not None else (0, 0)
         image_fingerprint = self._image_fingerprint(image)
         row_key = self._row_key(row, image, image_fingerprint)
         if row_key is None:

@@ -129,6 +129,13 @@ class HuggingfaceStreamingBackendTests(unittest.TestCase):
             self.assertTrue(all(isinstance(image, Image.Image) for image in images))
             self.assertEqual(tracker["iterations"] - iterations_before, 1)
 
+            iterations_before = tracker["iterations"]
+            resolved = backend.get_dataset_items([2, 0])
+            self.assertEqual(set(resolved), {0, 2})
+            self.assertEqual(tracker["iterations"] - iterations_before, 1)
+            self.assertEqual(backend.get_virtual_path(2), files[2])
+            self.assertEqual(backend.get_streaming_manifest().entries[2].entry_id, Path(files[2]).stem)
+
     def test_random_access_restarts_deterministic_iterator_without_shared_state(self):
         with tempfile.TemporaryDirectory() as directory:
             backend, tracker, _, _ = self.create_backend(

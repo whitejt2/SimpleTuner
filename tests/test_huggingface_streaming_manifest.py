@@ -164,6 +164,21 @@ class StreamingManifestTests(unittest.TestCase):
                 self.spec(sample_limit=1), lambda _spec: FakeIterableDataset(rows)
             ).build_in_memory()
 
+    def test_stable_rows_with_deferred_image_decoding_keep_unknown_dimensions(self):
+        class DeferredImage:
+            pass
+
+        manifest = StreamingManifestBuilder(
+            self.spec(sample_limit=1),
+            lambda _spec: FakeIterableDataset(
+                [{"id": "deferred", "image": DeferredImage(), "text": "caption"}]
+            ),
+        ).build_in_memory()
+
+        self.assertEqual(len(manifest.entries), 1)
+        self.assertEqual((manifest.entries[0].width, manifest.entries[0].height), (0, 0))
+        self.assertEqual(StreamingManifest.from_dict(manifest.to_dict()), manifest)
+
     def test_numpy_hwc_and_torch_chw_dimensions_are_interpreted_correctly(self):
         rows = [
             {"id": "hwc", "image": np.zeros((12, 18, 3), dtype=np.uint8), "text": "caption"},
