@@ -1,0 +1,5 @@
+--index-url https://download.pytorch.org/whl/cu130
+--extra-index-url https://pypi.org/simple
+-e .[cuda13,captioning-cuda13]
+vllm>=0.27.1
+torch>=2.13

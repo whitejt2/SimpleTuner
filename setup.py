@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from packaging.requirements import Requirement
 from setuptools import find_packages, setup
 
 
@@ -62,6 +63,22 @@ def get_version():
 def _python_tag() -> str:
     """Return the CPython ABI tag for the current interpreter."""
     return f"cp{sys.version_info.major}{sys.version_info.minor}"
+
+
+def unpin_requirement(requirement: str) -> str:
+    """Remove version constraints while preserving PEP 508 extras, URLs, and markers."""
+    parsed = Requirement(requirement)
+    extras = f"[{','.join(sorted(parsed.extras))}]" if parsed.extras else ""
+    url = f" @ {parsed.url}" if parsed.url else ""
+    marker = f" ; {parsed.marker}" if parsed.marker else ""
+    return f"{parsed.name}{extras}{url}{marker}"
+
+
+def apply_dependency_policy(requirements: list[str]) -> list[str]:
+    """Apply the opt-in latest-stable dependency policy."""
+    if os.environ.get("SIMPLETUNER_UNPIN_REQUIREMENTS") != "1":
+        return requirements
+    return [unpin_requirement(requirement) for requirement in requirements]
 
 
 PYTORCH_DEPENDENCIES = [
@@ -431,8 +448,8 @@ setup(
         ],
     },
     python_requires=">=3.12,<3.14",
-    install_requires=base_deps,
-    extras_require=extras_require,
+    install_requires=apply_dependency_policy(base_deps),
+    extras_require={name: apply_dependency_policy(requirements) for name, requirements in extras_require.items()},
     entry_points={
         "console_scripts": [
             "simpletuner=simpletuner.cli:main",

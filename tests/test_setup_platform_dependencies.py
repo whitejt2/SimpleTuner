@@ -1,27 +1,68 @@
+import os
 import runpy
 import unittest
 from pathlib import Path
 
 import setuptools
+from packaging.requirements import Requirement
 
 
-def load_setup_kwargs() -> dict:
+def load_setup(unpin: bool = False) -> tuple[dict, dict]:
     captured: dict = {}
     original_setup = setuptools.setup
+    original_unpin = os.environ.get("SIMPLETUNER_UNPIN_REQUIREMENTS")
 
     def fake_setup(**kwargs):
         captured.update(kwargs)
 
     setuptools.setup = fake_setup
     try:
-        runpy.run_path(str(Path(__file__).resolve().parents[1] / "setup.py"))
+        if unpin:
+            os.environ["SIMPLETUNER_UNPIN_REQUIREMENTS"] = "1"
+        else:
+            os.environ.pop("SIMPLETUNER_UNPIN_REQUIREMENTS", None)
+        namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / "setup.py"))
     finally:
         setuptools.setup = original_setup
+        if original_unpin is None:
+            os.environ.pop("SIMPLETUNER_UNPIN_REQUIREMENTS", None)
+        else:
+            os.environ["SIMPLETUNER_UNPIN_REQUIREMENTS"] = original_unpin
+
+    return captured, namespace
+
+
+def load_setup_kwargs() -> dict:
+    captured, _ = load_setup()
 
     return captured
 
 
 class SetupPlatformDependencyTests(unittest.TestCase):
+    def test_opt_in_policy_removes_version_specifiers(self):
+        setup_kwargs, _ = load_setup(unpin=True)
+
+        self.assertIn("trainingsample", setup_kwargs["install_requires"])
+        self.assertIn("fastapi[standard]", setup_kwargs["install_requires"])
+        self.assertIn("torch", setup_kwargs["extras_require"]["cuda13"])
+        self.assertIn("torchao", setup_kwargs["extras_require"]["cuda13"])
+        self.assertIn("caption-flow", setup_kwargs["extras_require"]["captioning-cuda13"])
+        self.assertIn("vllm", setup_kwargs["extras_require"]["captioning-cuda13"])
+
+    def test_unpin_requirement_preserves_extras_url_and_marker(self):
+        _, namespace = load_setup(unpin=True)
+
+        transformed = namespace["unpin_requirement"](
+            "example[feature] @ https://example.invalid/example.whl ; python_version < '3.14'"
+        )
+        parsed = Requirement(transformed)
+
+        self.assertEqual("example", parsed.name)
+        self.assertEqual({"feature"}, parsed.extras)
+        self.assertEqual("", str(parsed.specifier))
+        self.assertEqual("https://example.invalid/example.whl", parsed.url)
+        self.assertEqual('python_version < "3.14"', str(parsed.marker))
+
     def test_base_dependencies_require_trainingsample_0_3_range(self):
         install_requires = load_setup_kwargs()["install_requires"]
 
