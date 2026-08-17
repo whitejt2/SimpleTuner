@@ -6477,6 +6477,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         manager = Sapiens2TeacherManager(
             cache_dir=configured_hf_cache or "~/.cache/huggingface/hub",
             heartbeat_callback=self._identity_heartbeat,
+            precision=identity_config.precision,
         )
         self._identity_teacher_manager = manager
         preflight = IdentityReferencePreflight(
@@ -6520,6 +6521,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         configured_hf_cache = getattr(self.config, "cache_dir", None)
         manager = Sapiens2DenseTeacherManager(
             cache_dir=configured_hf_cache or "~/.cache/huggingface/hub",
+            precision=dense_config.precision,
         )
         self._dense_teacher_manager = manager
         try:

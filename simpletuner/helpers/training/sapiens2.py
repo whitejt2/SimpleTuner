@@ -33,6 +33,44 @@ SAPIENS2_DENSE_1B_REVISIONS = {
 }
 SAPIENS2_CACHE_IDENTITY_SCHEMA_VERSION = 1
 _PINNED_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+SAPIENS2_PRECISIONS = frozenset({"auto", "bf16", "nf4-bnb"})
+
+
+def resolve_sapiens2_precision(precision: str, device: torch.device | str) -> str:
+    precision = str(precision).strip().lower()
+    if precision not in SAPIENS2_PRECISIONS:
+        raise ValueError("Sapiens2 precision must be 'auto', 'bf16', or 'nf4-bnb'")
+    device = torch.device(device)
+    if precision != "auto":
+        return precision
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return "bf16"
+    total_memory = torch.cuda.get_device_properties(device).total_memory
+    return "nf4-bnb" if total_memory < 20 * 1024**3 else "bf16"
+
+
+def sapiens2_model_load_kwargs(precision: str, device: torch.device | str) -> dict:
+    resolved = resolve_sapiens2_precision(precision, device)
+    if resolved == "bf16":
+        return {"dtype": torch.bfloat16}
+    from transformers import BitsAndBytesConfig
+
+    return {
+        "dtype": torch.bfloat16,
+        "device_map": {"": str(torch.device(device))},
+        "quantization_config": BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        ),
+    }
+
+
+def place_sapiens2_model(model, device: torch.device | str):
+    if getattr(model, "is_loaded_in_4bit", False):
+        return model.to(device=device)
+    return model.to(device=device, dtype=torch.bfloat16)
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +242,7 @@ class Sapiens2PretrainTeacher:
         return self.asset.cache_identity(self.preprocess_spec)
 
     def to(self, device: torch.device | str) -> "Sapiens2PretrainTeacher":
-        self.model.to(device=device, dtype=torch.bfloat16)
+        place_sapiens2_model(self.model, device)
         return self
 
     def offload(self) -> None:
@@ -257,6 +295,7 @@ class Sapiens2TeacherManager:
         heartbeat_interval: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
         cache_clearer: Callable[[], None] | None = None,
+        precision: str = "auto",
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser()
         uses_default_loaders = model_loader is None and processor_loader is None
@@ -269,6 +308,7 @@ class Sapiens2TeacherManager:
         self.heartbeat_interval = heartbeat_interval
         self.clock = clock
         self.cache_clearer = cache_clearer or self._clear_accelerator_cache
+        self.precision = precision
         self._teacher: Sapiens2PretrainTeacher | None = None
         self.last_inventory: Sapiens2AssetInventory | None = None
 
@@ -396,9 +436,10 @@ class Sapiens2TeacherManager:
                 model = self.model_loader(
                     requested.repo_id,
                     **shared_kwargs,
-                    dtype=torch.bfloat16,
+                    **sapiens2_model_load_kwargs(self.precision, device),
                 )
-                model.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
+                model.eval().requires_grad_(False)
+                place_sapiens2_model(model, device)
                 self._record_inventory(requested, local_files_only=local_files_only)
         except Exception as exc:
             raise RuntimeError(

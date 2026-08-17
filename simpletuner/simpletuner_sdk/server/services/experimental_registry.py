@@ -108,6 +108,7 @@ DEFAULT_EXPERIMENTAL_FEATURES: Tuple[ExperimentalFeature, ...] = (
             "sapiens2_identity_decode_mode",
             "sapiens2_identity_keep_loaded",
             "sapiens2_identity_max_reference_images",
+            "sapiens2_precision",
         ),
         canonical_tab="training",
         canonical_anchor="#sapiens2_identity_anchor_enabled",
@@ -127,6 +128,7 @@ DEFAULT_EXPERIMENTAL_FEATURES: Tuple[ExperimentalFeature, ...] = (
         field_names=(
             "sapiens2_dense_anchor_enabled",
             "sapiens2_model_size",
+            "sapiens2_precision",
             "sapiens2_dense_anchor_tasks",
             "sapiens2_dense_anchor_weight",
             "sapiens2_dense_pose_weight",

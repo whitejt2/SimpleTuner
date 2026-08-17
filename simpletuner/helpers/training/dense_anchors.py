@@ -30,7 +30,12 @@ from simpletuner.helpers.training.auxiliary_schedule import (
     PeriodicAuxiliary,
 )
 from simpletuner.helpers.training.identity_anchor import decode_clean_latents, estimate_clean_latents
-from simpletuner.helpers.training.sapiens2 import SAPIENS2_DENSE_1B_ASSETS, Sapiens2DenseAssetSpec
+from simpletuner.helpers.training.sapiens2 import (
+    SAPIENS2_DENSE_1B_ASSETS,
+    Sapiens2DenseAssetSpec,
+    place_sapiens2_model,
+    sapiens2_model_load_kwargs,
+)
 
 
 class DenseTask(str, Enum):
@@ -278,6 +283,7 @@ class DenseAnchorConfig:
     keep_loaded: bool = False
     local_files_only: bool = False
     asset_specs: Mapping[DenseTask, Sapiens2DenseAssetSpec] | None = None
+    precision: str = "auto"
 
     @classmethod
     def from_config(cls, config: Any) -> "DenseAnchorConfig":
@@ -304,6 +310,7 @@ class DenseAnchorConfig:
         strict_targets = _config_bool(config, "sapiens2_dense_strict_targets", True)
         predict_x0 = _config_bool(config, "sapiens2_dense_predict_x0", True)
         decode_mode = str(_config_value(config, "sapiens2_dense_decode_mode", "tae")).strip().lower()
+        precision = str(_config_value(config, "sapiens2_precision", "auto")).strip().lower()
         if weight < 0 or any(value < 0 for value in task_weights.values()):
             raise ValueError("Sapiens2 dense weights must be non-negative")
         if start_step < 0 or end_step < 0 or (end_step and end_step < start_step):
@@ -312,6 +319,8 @@ class DenseAnchorConfig:
             raise ValueError("Sapiens2 dense cadence must be positive")
         if decode_mode not in {"tae", "vae"}:
             raise ValueError("Sapiens2 dense decode mode must be 'tae' or 'vae'")
+        if precision not in {"auto", "bf16", "nf4-bnb"}:
+            raise ValueError("Sapiens2 precision must be 'auto', 'bf16', or 'nf4-bnb'")
         if enabled and not strict_targets:
             raise ValueError("enabled Sapiens2 dense anchoring requires strict complete targets")
         if enabled and not predict_x0:
@@ -341,6 +350,7 @@ class DenseAnchorConfig:
             keep_loaded=_config_bool(config, "sapiens2_dense_keep_loaded", False),
             local_files_only=_config_bool(config, "local_files_only", False),
             asset_specs=assets,
+            precision=precision,
         )
 
     def resolved_cache_dir(self) -> Path:
@@ -434,7 +444,7 @@ class Sapiens2DenseTeacher:
             return torch.bfloat16
 
     def to(self, device: torch.device | str) -> "Sapiens2DenseTeacher":
-        self.model.to(device=device, dtype=torch.bfloat16)
+        place_sapiens2_model(self.model, device)
         return self
 
     def offload(self) -> None:
@@ -483,11 +493,13 @@ class Sapiens2DenseTeacherManager:
         model_loader: Callable | None = None,
         processor_loader: Callable | None = None,
         cache_clearer: Callable[[], None] | None = None,
+        precision: str = "auto",
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser()
         self.model_loader = model_loader or self._load_model
         self.processor_loader = processor_loader or self._load_processor
         self.cache_clearer = cache_clearer or self._clear_accelerator_cache
+        self.precision = precision
         self.teacher: Sapiens2DenseTeacher | None = None
 
     @staticmethod
@@ -542,8 +554,14 @@ class Sapiens2DenseTeacherManager:
         try:
             processor = self.processor_loader(spec.repo_id, **kwargs)
             preprocess_spec = Sapiens2DensePreprocessSpec.from_processor(spec.task, processor)
-            model = self.model_loader(spec.repo_id, **kwargs, task=spec.task, dtype=torch.bfloat16)
-            model.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
+            model = self.model_loader(
+                spec.repo_id,
+                **kwargs,
+                task=spec.task,
+                **sapiens2_model_load_kwargs(self.precision, device),
+            )
+            model.eval().requires_grad_(False)
+            place_sapiens2_model(model, device)
             self.teacher = Sapiens2DenseTeacher(model, spec, preprocess_spec)
         except BaseException:
             if model is not None:
@@ -1047,6 +1065,13 @@ def _resize_and_pad(images: torch.Tensor, target_size: tuple[int, int]) -> torch
     return F.pad(resized, (pad_left, pad_right, pad_top, pad_bottom))
 
 
+def _dense_teacher_saved_tensor_context(images: torch.Tensor):
+    """Offload frozen-teacher activations without CUDA pinned-host allocation."""
+    if images.device.type == "cuda":
+        return torch.autograd.graph.save_on_cpu(pin_memory=False)
+    return nullcontext()
+
+
 class DenseAnchorRegularizer:
     """Run one scheduled frozen dense teacher on a differentiable decoded-x0 image."""
 
@@ -1190,9 +1215,7 @@ class DenseAnchorRegularizer:
         }
         try:
             teacher_started = self.clock()
-            saved_tensor_context = (
-                torch.autograd.graph.save_on_cpu(pin_memory=True) if images.device.type == "cuda" else nullcontext()
-            )
+            saved_tensor_context = _dense_teacher_saved_tensor_context(images)
             with saved_tensor_context:
                 prediction = teacher.prediction(images, output_size=tuple(target.shape[-2:]))
             metrics["sapiens2_dense/teacher_seconds"] = max(0.0, self.clock() - teacher_started)

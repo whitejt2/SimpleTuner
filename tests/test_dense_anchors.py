@@ -709,6 +709,17 @@ class FakeDenseFoundation:
 
 
 class DenseAnchorRuntimeTests(unittest.TestCase):
+    def test_cuda_teacher_activation_offload_uses_pageable_cpu_memory(self):
+        from simpletuner.helpers.training.dense_anchors import _dense_teacher_saved_tensor_context
+
+        fake_images = SimpleNamespace(device=torch.device("cuda"))
+        sentinel = object()
+        with patch("torch.autograd.graph.save_on_cpu", return_value=sentinel) as save_on_cpu:
+            context = _dense_teacher_saved_tensor_context(fake_images)
+
+        self.assertIs(sentinel, context)
+        save_on_cpu.assert_called_once_with(pin_memory=False)
+
     @staticmethod
     def _target(task):
         if task is DenseTask.SEG:

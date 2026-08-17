@@ -368,6 +368,27 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
     )
     registry._add_field(
         ConfigField(
+            name="sapiens2_precision",
+            arg_name="--sapiens2_precision",
+            ui_label="Sapiens2 Teacher Precision",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="auto",
+            choices=[
+                {"value": "auto", "label": "Auto (NF4 on low-VRAM GPUs)"},
+                {"value": "nf4-bnb", "label": "NF4 (BitsAndBytes)"},
+                {"value": "bf16", "label": "BF16"},
+            ],
+            help_text="Weight precision shared by Sapiens2 identity and dense teachers.",
+            tooltip="Auto selects NF4 below 20 GB VRAM so the maintained 1B teachers fit alongside Krea2.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.205,
+            documentation="OPTIONS.md#--sapiens2_precision",
+        )
+    )
+    registry._add_field(
+        ConfigField(
             name="sapiens2_dense_anchor_enabled",
             arg_name="--sapiens2_dense_anchor_enabled",
             ui_label="Enable Sapiens2 Dense Anchors",

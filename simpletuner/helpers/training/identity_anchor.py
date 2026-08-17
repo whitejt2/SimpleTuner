@@ -99,6 +99,7 @@ class IdentityAnchorConfig:
     keep_loaded: bool = False
     max_reference_images: int = 64
     local_files_only: bool = False
+    precision: str = "auto"
 
     @classmethod
     def from_config(cls, config: Any) -> "IdentityAnchorConfig":
@@ -129,6 +130,7 @@ class IdentityAnchorConfig:
             _config_value(config, "sapiens2_identity_similarity_mode", "nearest")
         ).strip().lower()
         decode_mode = str(_config_value(config, "sapiens2_identity_decode_mode", "tae")).strip().lower()
+        precision = str(_config_value(config, "sapiens2_precision", "auto")).strip().lower()
         if weight < 0:
             raise ValueError("Sapiens2 identity weight must be non-negative")
         if start_step < 0 or end_step < 0 or ramp_start_step < 0 or ramp_steps < 0:
@@ -143,6 +145,8 @@ class IdentityAnchorConfig:
             raise ValueError("Sapiens2 identity similarity mode must be 'nearest' or 'centroid'")
         if decode_mode not in {"tae", "vae"}:
             raise ValueError("Sapiens2 identity decode mode must be 'tae' or 'vae'")
+        if precision not in {"auto", "bf16", "nf4-bnb"}:
+            raise ValueError("Sapiens2 precision must be 'auto', 'bf16', or 'nf4-bnb'")
         if cache_map and not reference_map:
             raise ValueError("sapiens2_identity_cache_map requires sapiens2_identity_reference_map")
         unknown_cache_ids = set(cache_map) - set(reference_map)
@@ -169,6 +173,7 @@ class IdentityAnchorConfig:
             keep_loaded=_config_bool(config, "sapiens2_identity_keep_loaded", False),
             max_reference_images=max_reference_images,
             local_files_only=_config_bool(config, "local_files_only", False),
+            precision=precision,
         )
 
     def resolved_cache_dir(self) -> Path:
@@ -735,7 +740,7 @@ class IdentityAnchorRegularizer:
         teacher_started = self.clock()
         try:
             saved_tensor_context = (
-                torch.autograd.graph.save_on_cpu(pin_memory=True) if images.device.type == "cuda" else nullcontext()
+                torch.autograd.graph.save_on_cpu(pin_memory=False) if images.device.type == "cuda" else nullcontext()
             )
             with saved_tensor_context:
                 predicted_features = _pool_identity_features(self.teacher.features(images))
