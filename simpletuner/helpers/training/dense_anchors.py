@@ -527,8 +527,36 @@ class Sapiens2DenseTeacher:
         output_size: tuple[int, int],
         input_scale: float = 1.0,
     ) -> torch.Tensor:
-        output = self.model(pixel_values=self.preprocess(images, input_scale=input_scale))
+        prepared = self.preprocess(images, input_scale=input_scale)
+        if self.adapter.task is DenseTask.POINTMAP and input_scale < 1.0:
+            output = self._scaled_pointmap_output(prepared)
+        else:
+            output = self.model(pixel_values=prepared)
         return self.adapter.resize_prediction(self.adapter.extract(output), output_size)
+
+    def _scaled_pointmap_output(self, pixel_values: torch.Tensor) -> Mapping[str, torch.Tensor | None]:
+        """Run a flexible pointmap grid while preserving the fixed-grid metric scale head."""
+        outputs = self.model.model(pixel_values)
+        patch_size = self.model.config.patch_size
+        if isinstance(patch_size, int):
+            patch_height = patch_width = patch_size
+        else:
+            patch_height, patch_width = patch_size
+        batch_size, _, height, width = pixel_values.shape
+        grid_height, grid_width = height // patch_height, width // patch_width
+        patch_tokens = outputs.last_hidden_state[:, 1 + self.model.config.num_register_tokens :]
+        feature_map = patch_tokens.transpose(1, 2).reshape(batch_size, -1, grid_height, grid_width)
+        pointmaps = self.model.decode_head(feature_map)
+
+        scale_head = self.model.scale_head
+        if isinstance(scale_head, torch.nn.Identity):
+            scales = None
+        else:
+            official_height, official_width = self.preprocess_spec.size
+            official_grid = (official_height // patch_height, official_width // patch_width)
+            scale_features = F.interpolate(feature_map, size=official_grid, mode="bilinear", align_corners=False)
+            scales = scale_head(scale_features)
+        return {"pointmaps": pointmaps, "scales": scales}
 
 
 class Sapiens2DenseTeacherManager:
@@ -1268,8 +1296,10 @@ class DenseAnchorRegularizer:
             raise ValueError("every enabled dense task requires a matching exact Sapiens2 1B asset")
         self.clock = clock
         self.enabled = bool(self.weight > 0 and any(self.task_weights.values()))
+        self._pending_unload: tuple[dict[str, Any], DenseTask, float] | None = None
 
     def close(self) -> None:
+        self._pending_unload = None
         self.teacher_manager.unload()
 
     @staticmethod
@@ -1300,21 +1330,31 @@ class DenseAnchorRegularizer:
         metrics["sapiens2_dense/unload_pending"] = 1.0
         backward_started = self.clock()
 
-        def unload(gradient):
+        def record_teacher_backward(gradient):
             metrics["sapiens2_dense/backward_seconds"] = max(0.0, self.clock() - backward_started)
-            started = self.clock()
-            self.teacher_manager.unload()
-            metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
-            metrics["sapiens2_dense/unload_pending"] = 0.0
-            logger.info(
-                "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs",
-                task.value,
-                metrics["sapiens2_dense/backward_seconds"],
-                metrics["sapiens2_dense/unload_seconds"],
-            )
             return gradient
 
-        images.register_hook(unload)
+        images.register_hook(record_teacher_backward)
+        self._pending_unload = (metrics, task, backward_started)
+
+    def finalize_after_backward(self) -> None:
+        """Unload a teacher after the complete training backward, never from an autograd hook."""
+        pending = self._pending_unload
+        if pending is None:
+            return
+        self._pending_unload = None
+        metrics, task, backward_started = pending
+        metrics.setdefault("sapiens2_dense/backward_seconds", max(0.0, self.clock() - backward_started))
+        started = self.clock()
+        self.teacher_manager.unload()
+        metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
+        metrics["sapiens2_dense/unload_pending"] = 0.0
+        logger.info(
+            "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs",
+            task.value,
+            metrics["sapiens2_dense/backward_seconds"],
+            metrics["sapiens2_dense/unload_seconds"],
+        )
 
     def compute_loss(
         self,
@@ -1494,6 +1534,12 @@ class Sapiens2AnchorCoordinator:
         current = self.schedule.state_dict()
         current["last_optimizer_step"] = last_step
         self.schedule.load_state_dict(current)
+
+    def finalize_after_backward(self) -> None:
+        if self.identity_regularizer is not None:
+            self.identity_regularizer.finalize_after_backward()
+        if self.dense_regularizer is not None:
+            self.dense_regularizer.finalize_after_backward()
 
     def compute_loss(
         self,
