@@ -809,6 +809,9 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         self.assertEqual([("load", "cpu"), ("unload", None)], calls)
         self.assertIsNone(regularizer.teacher)
 
+        regularizer.release_teacher()
+        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
+
     def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
         regularizer = self._regularizer()
         ran_at = []
