@@ -52,6 +52,7 @@
   "sapiens2_identity_cache_dir": "",
   "sapiens2_identity_reference_dir": "/home/simpletuner/.simpletuner/datasets/@k999llyk",
   "sapiens2_identity_similarity_mode": "centroid",
+  "sapiens2_identity_keep_loaded": true,
   "sapiens2_identity_teacher_input_scale": 0.25,
   "sapiens2_precision": "nf4-bnb",
   "scheduled_sampling_reflexflow": false,
