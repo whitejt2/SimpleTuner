@@ -23,6 +23,19 @@ class TestCheckpointInferenceService(unittest.TestCase):
         self.service = CheckpointInferenceService()
         self.service._load_environment = Mock(return_value=(self.config, self.output_dir))
 
+    def test_normalise_inference_settings_defaults_and_accepts_negative_lora_strength(self) -> None:
+        self.assertEqual(self.service._normalise_inference_settings({})["lora_strength"], 1.0)
+        self.assertEqual(
+            self.service._normalise_inference_settings({"lora_strength": -4.75})["lora_strength"],
+            -4.75,
+        )
+
+    def test_normalise_inference_settings_rejects_invalid_lora_strength(self) -> None:
+        for value in (-5.01, 5.01, float("nan"), float("inf"), "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(CheckpointInferenceServiceError, "lora_strength"):
+                    self.service._normalise_inference_settings({"lora_strength": value})
+
     @patch("simpletuner.simpletuner_sdk.server.services.checkpoint_inference_service.process_keeper")
     def test_active_session_prunes_stale_records(self, process_keeper: MagicMock) -> None:
         active = {"session_id": "active", "job_id": "active-job", "environment": "active-env"}
@@ -160,7 +173,14 @@ class TestCheckpointInferenceService(unittest.TestCase):
             keep_loaded=True,
             streaming_preview=True,
             idle_timeout_minutes=7,
-            settings={"seed": 123, "validation_resolution": "512,768x512"},
+            settings={
+                "seed": 123,
+                "lora_strength": -2.5,
+                "validation_resolution": "512,768x512",
+                "pretrained_model_name_or_path": "  krea/Krea-2-Turbo  ",
+                "pretrained_transformer_model_name_or_path": "  krea/Krea-2-Turbo  ",
+                "model_flavour": " turbo ",
+            },
         )
 
         self.assertEqual(result["status"], "loading")
@@ -170,7 +190,14 @@ class TestCheckpointInferenceService(unittest.TestCase):
         self.assertEqual(payload["checkpoint_names"], ["checkpoint-100"])
         self.assertEqual(payload["filename_style"], "content-hash")
         self.assertTrue(payload["streaming_preview"])
+        self.assertEqual(payload["settings"]["lora_strength"], -2.5)
         self.assertEqual(payload["settings"]["validation_resolution"], "512,768x512")
+        self.assertEqual(payload["settings"]["pretrained_model_name_or_path"], "krea/Krea-2-Turbo")
+        self.assertEqual(
+            payload["settings"]["pretrained_transformer_model_name_or_path"],
+            "krea/Krea-2-Turbo",
+        )
+        self.assertEqual(payload["settings"]["model_flavour"], "turbo")
         self.assertEqual(payload["idle_timeout_seconds"], 420)
         self.assertTrue((self.output_dir / "inference" / result["session_id"]).is_dir())
 
@@ -441,11 +468,15 @@ class TestCheckpointInferenceService(unittest.TestCase):
             session_id=session_id,
             custom_prompts=["another prompt"],
             filename_style="prompt",
-            settings={"seed": 3},
+            settings={"seed": 3, "lora_strength": -3.5},
         )
 
         self.assertEqual(result["status"], "queued")
         process_keeper.send_process_command.assert_called_once()
+        self.assertEqual(
+            process_keeper.send_process_command.call_args.args[2]["settings"]["lora_strength"],
+            -3.5,
+        )
         state = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
         self.assertEqual(state["status"], "queued")
 

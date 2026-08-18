@@ -407,24 +407,52 @@ class WebUICollapsedSectionsAPITestCase(_WebUIBaseTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {"filename_style": "descriptive", "keep_loaded": False, "streaming_preview": False},
+            {
+                "filename_style": "descriptive",
+                "keep_loaded": False,
+                "streaming_preview": False,
+                "pretrained_model_name_or_path": "",
+                "pretrained_transformer_model_name_or_path": "",
+                "model_flavour": "",
+            },
         )
 
         response = self.client.post(
             "/api/webui/ui-state/checkpoint-inference",
-            json={"filename_style": "prompt", "keep_loaded": True, "streaming_preview": True},
+            json={
+                "filename_style": "prompt",
+                "keep_loaded": True,
+                "streaming_preview": True,
+                "pretrained_model_name_or_path": "krea/Krea-2-Turbo",
+                "pretrained_transformer_model_name_or_path": "krea/Krea-2-Turbo",
+                "model_flavour": "turbo",
+            },
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {"filename_style": "prompt", "keep_loaded": True, "streaming_preview": True},
+            {
+                "filename_style": "prompt",
+                "keep_loaded": True,
+                "streaming_preview": True,
+                "pretrained_model_name_or_path": "krea/Krea-2-Turbo",
+                "pretrained_transformer_model_name_or_path": "krea/Krea-2-Turbo",
+                "model_flavour": "turbo",
+            },
         )
 
         response = self.client.get("/api/webui/ui-state/checkpoint-inference")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {"filename_style": "prompt", "keep_loaded": True, "streaming_preview": True},
+            {
+                "filename_style": "prompt",
+                "keep_loaded": True,
+                "streaming_preview": True,
+                "pretrained_model_name_or_path": "krea/Krea-2-Turbo",
+                "pretrained_transformer_model_name_or_path": "krea/Krea-2-Turbo",
+                "model_flavour": "turbo",
+            },
         )
 
     def test_checkpoint_inference_settings_reject_unknown_filename_style(self) -> None:

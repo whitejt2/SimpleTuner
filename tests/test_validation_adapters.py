@@ -1,12 +1,20 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from simpletuner.helpers.training.validation import Validation
 from simpletuner.helpers.training.validation_adapters import ValidationAdapterRun, build_validation_adapter_runs
+from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
 
 
 class ValidationAdapterBuilderTests(unittest.TestCase):
+    def test_validation_adapter_flavour_field_exposes_krea_turbo(self):
+        field = FieldRegistry().get_field("validation_adapter_model_flavour")
+
+        self.assertIsNotNone(field)
+        self.assertIn({"value": "turbo", "label": "Turbo sampling"}, field.choices)
+
     def test_no_inputs_returns_base_run(self):
         runs = build_validation_adapter_runs(None, None)
         self.assertEqual(1, len(runs))
@@ -140,6 +148,7 @@ class _Pipeline:
             "transformer": self.transformer,
             "transformer_2": self.transformer_2,
         }
+        self.config = SimpleNamespace(is_distilled=False)
 
     def load_lora_weights(self, location, **kwargs):
         self.load_calls.append((location, kwargs))
@@ -149,6 +158,28 @@ class _Pipeline:
 
     def delete_adapters(self, names):
         self.delete_calls.append(names)
+
+
+class _ReplacingPipeline(_Pipeline):
+    def __init__(self):
+        super().__init__()
+        self.active = ["default"]
+
+    def get_active_adapters(self):
+        return list(self.active)
+
+    def load_lora_weights(self, location, **kwargs):
+        super().load_lora_weights(location, **kwargs)
+        self.active = [kwargs["adapter_name"]]
+
+    def set_adapters(self, names, scales):
+        super().set_adapters(names, scales)
+        self.active = list(names) if isinstance(names, list) else [names]
+
+    def delete_adapters(self, names):
+        super().delete_adapters(names)
+        removed = set(names if isinstance(names, list) else [names])
+        self.active = [name for name in self.active if name not in removed]
 
 
 class _StageModel:
@@ -171,6 +202,10 @@ class _StageModel:
 
     def validation_adapter_component(self, target_stage):
         return None
+
+    def validation_adapter_pipeline_overrides(self, adapter_run):
+        del adapter_run
+        return {"is_distilled": True}
 
 
 class _WanStageModel(_StageModel):
@@ -213,6 +248,25 @@ class ValidationAdapterStageLoadingTests(unittest.TestCase):
                 self.assertEqual(("refiner_two", 0.4), stage2_pipeline.set_calls[0])
 
         self.assertEqual("refiner_two", stage2_pipeline.delete_calls[0])
+
+    def test_adapter_run_temporarily_applies_and_restores_pipeline_overrides(self):
+        pipeline = _Pipeline()
+        validator = self._validator(_StageModel(pipeline))
+        run = build_validation_adapter_runs("repo/turbo:turbo.safetensors", None)[0]
+
+        self.assertFalse(pipeline.config.is_distilled)
+        with validator._temporary_validation_adapters(run):
+            self.assertTrue(pipeline.config.is_distilled)
+        self.assertFalse(pipeline.config.is_distilled)
+
+    def test_loading_validation_adapter_cannot_replace_active_training_adapter(self):
+        pipeline = _ReplacingPipeline()
+        validator = self._validator(_StageModel(pipeline))
+        run = build_validation_adapter_runs("repo/turbo:turbo.safetensors", None)[0]
+
+        with validator._temporary_validation_adapters(run):
+            self.assertEqual(["default", "turbo_turbo"], pipeline.active)
+        self.assertEqual(["default"], pipeline.active)
 
     def test_wan_low_stage_uses_transformer_2_component(self):
         pipeline = _Pipeline()

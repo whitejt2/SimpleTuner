@@ -33,13 +33,13 @@ SAPIENS2_DENSE_1B_REVISIONS = {
 }
 SAPIENS2_CACHE_IDENTITY_SCHEMA_VERSION = 1
 _PINNED_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
-SAPIENS2_PRECISIONS = frozenset({"auto", "bf16", "nf4-bnb"})
+SAPIENS2_PRECISIONS = frozenset({"auto", "bf16", "nf4-bnb", "fp8-torchao"})
 
 
 def resolve_sapiens2_precision(precision: str, device: torch.device | str) -> str:
     precision = str(precision).strip().lower()
     if precision not in SAPIENS2_PRECISIONS:
-        raise ValueError("Sapiens2 precision must be 'auto', 'bf16', or 'nf4-bnb'")
+        raise ValueError("Sapiens2 precision must be 'auto', 'bf16', 'nf4-bnb', or 'fp8-torchao'")
     device = torch.device(device)
     if precision != "auto":
         return precision
@@ -53,6 +53,15 @@ def sapiens2_model_load_kwargs(precision: str, device: torch.device | str) -> di
     resolved = resolve_sapiens2_precision(precision, device)
     if resolved == "bf16":
         return {"dtype": torch.bfloat16}
+    if resolved == "fp8-torchao":
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig
+        from transformers import TorchAoConfig
+
+        return {
+            "dtype": torch.bfloat16,
+            "device_map": {"": str(torch.device(device))},
+            "quantization_config": TorchAoConfig(Float8DynamicActivationFloat8WeightConfig()),
+        }
     from transformers import BitsAndBytesConfig
 
     return {
@@ -68,7 +77,10 @@ def sapiens2_model_load_kwargs(precision: str, device: torch.device | str) -> di
 
 
 def place_sapiens2_model(model, device: torch.device | str):
-    if getattr(model, "is_loaded_in_4bit", False):
+    quantizer = getattr(model, "hf_quantizer", None)
+    quantization_config = getattr(quantizer, "quantization_config", None)
+    quantization_method = str(getattr(quantization_config, "quant_method", "")).lower()
+    if getattr(model, "is_loaded_in_4bit", False) or "torchao" in quantization_method:
         return model.to(device=device)
     return model.to(device=device, dtype=torch.bfloat16)
 

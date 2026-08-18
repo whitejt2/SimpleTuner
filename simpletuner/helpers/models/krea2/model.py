@@ -259,6 +259,16 @@ class Krea2(ImageModelFoundation):
     def supports_crepa_self_flow(self) -> bool:
         return True
 
+    def validation_adapter_pipeline_overrides(self, adapter_run) -> dict[str, object]:
+        if getattr(adapter_run, "is_base", False):
+            return {}
+        flavour = str(getattr(self.config, "validation_adapter_model_flavour", "inherit") or "inherit").lower()
+        if flavour == "turbo":
+            return {"is_distilled": True}
+        if flavour == "raw":
+            return {"is_distilled": False}
+        return {}
+
     def _prepare_crepa_self_flow_batch(self, batch: dict, state: dict) -> dict:
         return self._prepare_image_crepa_self_flow_batch(batch, state, patch_size=self._patch_size())
 

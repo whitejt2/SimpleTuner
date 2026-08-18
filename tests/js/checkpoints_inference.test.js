@@ -77,7 +77,11 @@ describe('checkpoint inference manager', () => {
             streaming_preview: true,
             idle_timeout_minutes: 9,
             seed: '42',
+            lora_strength: -2.5,
             validation_resolution: '512,768x512',
+            pretrained_model_name_or_path: 'krea/Krea-2-Turbo',
+            pretrained_transformer_model_name_or_path: 'krea/Krea-2-Turbo',
+            model_flavour: 'turbo',
         });
         window.ApiClient.fetch.mockResolvedValue({
             ok: true,
@@ -97,9 +101,39 @@ describe('checkpoint inference manager', () => {
             keep_loaded: true,
             streaming_preview: true,
             idle_timeout_minutes: 9,
-            settings: { seed: 42, validation_resolution: '512,768x512' },
+            settings: {
+                seed: 42,
+                lora_strength: -2.5,
+                validation_resolution: '512,768x512',
+                pretrained_model_name_or_path: 'krea/Krea-2-Turbo',
+                pretrained_transformer_model_name_or_path: 'krea/Krea-2-Turbo',
+                model_flavour: 'turbo',
+            },
         }));
         expect(manager.inference.session.session_id).toBe('session-one');
+    });
+
+    test('defaults LoRA strength and falls back from invalid local values', () => {
+        expect(manager.inferenceSettings().lora_strength).toBe(1);
+
+        manager.inference.form.lora_strength = '';
+        expect(manager.inferenceSettings().lora_strength).toBe(1);
+
+        manager.inference.form.lora_strength = 'not-a-number';
+        expect(manager.inferenceSettings().lora_strength).toBe(1);
+    });
+
+    test('submits changed LoRA strength for a keep-loaded prompt', async () => {
+        manager.inference.session = { session_id: 'session-one', status: 'loaded' };
+        manager.inference.interactivePrompt = 'another prompt';
+        manager.inference.form.lora_strength = -4.25;
+        window.ApiClient.fetch.mockResolvedValue({ ok: true, json: async () => ({ status: 'queued' }) });
+        jest.spyOn(manager, 'scheduleInferenceStatusPoll').mockImplementation(() => {});
+
+        await manager.queueInteractivePrompt();
+
+        const [, options] = window.ApiClient.fetch.mock.calls[0];
+        expect(JSON.parse(options.body).settings.lora_strength).toBe(-4.25);
     });
 
     test('shows the newest streaming or completed output in setup', () => {
@@ -172,7 +206,14 @@ describe('checkpoint inference manager', () => {
         window.ApiClient.fetch
             .mockResolvedValueOnce({
                 ok: true,
-                json: async () => ({ filename_style: 'prompt', keep_loaded: true, streaming_preview: true }),
+                json: async () => ({
+                    filename_style: 'prompt',
+                    keep_loaded: true,
+                    streaming_preview: true,
+                    pretrained_model_name_or_path: 'krea/Krea-2-Turbo',
+                    pretrained_transformer_model_name_or_path: 'krea/Krea-2-Turbo',
+                    model_flavour: 'turbo',
+                }),
             })
             .mockResolvedValueOnce({
                 ok: true,
@@ -187,6 +228,9 @@ describe('checkpoint inference manager', () => {
         expect(manager.inference.form.filename_style).toBe('prompt');
         expect(manager.inference.form.keep_loaded).toBe(true);
         expect(manager.inference.form.streaming_preview).toBe(true);
+        expect(manager.inference.form.pretrained_model_name_or_path).toBe('krea/Krea-2-Turbo');
+        expect(manager.inference.form.pretrained_transformer_model_name_or_path).toBe('krea/Krea-2-Turbo');
+        expect(manager.inference.form.model_flavour).toBe('turbo');
 
         manager.inference.form.filename_style = 'content-hash';
         manager.inference.form.keep_loaded = false;
@@ -200,6 +244,9 @@ describe('checkpoint inference manager', () => {
                     filename_style: 'content-hash',
                     keep_loaded: false,
                     streaming_preview: true,
+                    pretrained_model_name_or_path: 'krea/Krea-2-Turbo',
+                    pretrained_transformer_model_name_or_path: 'krea/Krea-2-Turbo',
+                    model_flavour: 'turbo',
                 }),
             })
         );

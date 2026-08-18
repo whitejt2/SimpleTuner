@@ -15,6 +15,8 @@ from simpletuner.helpers.training.sapiens2 import (
     Sapiens2PretrainTeacher,
     Sapiens2PreprocessSpec,
     Sapiens2TeacherManager,
+    place_sapiens2_model,
+    sapiens2_model_load_kwargs,
 )
 
 
@@ -77,6 +79,30 @@ class LoaderHarness:
 
 
 class Sapiens2AssetSpecTests(unittest.TestCase):
+    def test_fp8_torchao_precision_builds_dynamic_float8_quantization(self):
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig
+        from transformers import TorchAoConfig
+
+        kwargs = sapiens2_model_load_kwargs("fp8-torchao", "cuda")
+
+        self.assertEqual(torch.bfloat16, kwargs["dtype"])
+        self.assertEqual({"": "cuda"}, kwargs["device_map"])
+        self.assertIsInstance(kwargs["quantization_config"], TorchAoConfig)
+        self.assertIsInstance(
+            kwargs["quantization_config"].quant_type,
+            Float8DynamicActivationFloat8WeightConfig,
+        )
+
+    def test_torchao_teacher_moves_without_casting_float8_weights(self):
+        model = FakeModel()
+        model.hf_quantizer = SimpleNamespace(
+            quantization_config=SimpleNamespace(quant_method="torchao")
+        )
+
+        place_sapiens2_model(model, "cpu")
+
+        self.assertEqual(((), {"device": "cpu"}), model.moves[-1])
+
     def test_canonical_asset_is_exact_pretrain_1b_revision(self):
         spec = Sapiens2AssetSpec()
 

@@ -191,7 +191,20 @@ class VideoTAEDecoder(_BaseTAEDecoder):
         if latents.shape[1] == self.model.latent_channels:
             latents = latents.permute(0, 2, 1, 3, 4)
         latents = latents.to(device=self.device, dtype=self.dtype)
-        return self.model.decode_video_differentiable(latents)
+        differentiable = getattr(self.model, "decode_video_differentiable", None)
+        if callable(differentiable):
+            return differentiable(latents)
+        decode = self.model.decode_video
+        undecorated = getattr(decode, "__wrapped__", None)
+        if undecorated is None:
+            raise RuntimeError("The configured video TAE does not expose a differentiable decode implementation")
+        frames = undecorated(
+            self.model,
+            latents,
+            parallel=self.parallel,
+            show_progress_bar=False,
+        )
+        return frames.clamp(0, 1)
 
 
 def _instantiate_image_decoder(spec: ImageTAESpec, device: torch.device, dtype: torch.dtype) -> ImageTAEDecoder:

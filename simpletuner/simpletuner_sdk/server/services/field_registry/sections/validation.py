@@ -977,6 +977,29 @@ def register_validation_fields(registry: "FieldRegistry") -> None:
 
     registry._add_field(
         ConfigField(
+            name="validation_adapter_model_flavour",
+            arg_name="--validation_adapter_model_flavour",
+            ui_label="Validation Adapter Sampling Flavour",
+            field_type=FieldType.SELECT,
+            tab="validation",
+            section="validation_adapters",
+            default_value="inherit",
+            choices=[
+                {"value": "inherit", "label": "Inherit base model"},
+                {"value": "raw", "label": "Raw sampling"},
+                {"value": "turbo", "label": "Turbo sampling"},
+            ],
+            dependencies=[FieldDependency(field="model_family", operator="equals", value="krea2")],
+            help_text="Temporarily use Raw or Turbo Krea2 timestep scheduling while a validation adapter is active.",
+            tooltip="Turbo sets the distilled Krea2 schedule (mu=1.15); pair it with 8 steps and guidance 0.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=4.5,
+            documentation="OPTIONS.md#--validation_adapter_model_flavour",
+        )
+    )
+
+    registry._add_field(
+        ConfigField(
             name="validation_adapter_config",
             arg_name="--validation_adapter_config",
             ui_label="Validation Adapter Config",

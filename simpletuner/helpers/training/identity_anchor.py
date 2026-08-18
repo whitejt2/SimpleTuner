@@ -145,8 +145,8 @@ class IdentityAnchorConfig:
             raise ValueError("Sapiens2 identity similarity mode must be 'nearest' or 'centroid'")
         if decode_mode not in {"tae", "vae"}:
             raise ValueError("Sapiens2 identity decode mode must be 'tae' or 'vae'")
-        if precision not in {"auto", "bf16", "nf4-bnb"}:
-            raise ValueError("Sapiens2 precision must be 'auto', 'bf16', or 'nf4-bnb'")
+        if precision not in {"auto", "bf16", "nf4-bnb", "fp8-torchao"}:
+            raise ValueError("Sapiens2 precision must be 'auto', 'bf16', 'nf4-bnb', or 'fp8-torchao'")
         if cache_map and not reference_map:
             raise ValueError("sapiens2_identity_cache_map requires sapiens2_identity_reference_map")
         unknown_cache_ids = set(cache_map) - set(reference_map)

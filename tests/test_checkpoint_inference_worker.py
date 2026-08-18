@@ -24,6 +24,60 @@ class _WorkerConfig:
 
 
 class TestCheckpointInferenceWorker(unittest.TestCase):
+    def test_checkpoint_runtime_applies_inference_model_overrides_before_trainer_init(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            trainer = MagicMock()
+            trainer.config = SimpleNamespace(
+                output_dir=temporary_directory,
+                model_family="krea2",
+                validation_negative_prompt="",
+            )
+            trainer.model.text_encoders = []
+            trainer.model.tokenizers = []
+            trainer.model.uses_validation_negative_prompt.return_value = False
+            trainer.model.pipeline = object()
+            trainer.distiller = None
+
+            runtime = object.__new__(CheckpointInferenceRuntime)
+            runtime.checkpoint_name = "checkpoint-176"
+            runtime.session_dir = Path(temporary_directory) / "session"
+            runtime.job_id = "test-runtime"
+
+            with (
+                patch("simpletuner.inference.Trainer", return_value=trainer) as trainer_class,
+                patch("simpletuner.inference.LocalDataBackend"),
+                patch("simpletuner.inference.TextEmbeddingCache") as embed_cache_class,
+                patch("simpletuner.inference.StateTracker"),
+                patch("simpletuner.inference.AttentionBackendController"),
+            ):
+                embed_cache_class.return_value.discover_all_files.return_value = None
+                runtime._load(
+                    {
+                        "--pretrained_model_name_or_path": "krea/Krea-2-Raw",
+                        "--model_flavour": "raw",
+                    },
+                    lambda: False,
+                    False,
+                    {
+                        "pretrained_transformer_model_name_or_path": "  krea/Krea-2-Turbo  ",
+                        "model_flavour": " turbo ",
+                    },
+                )
+
+            runtime_config = trainer_class.call_args.kwargs["config"]
+            self.assertEqual(runtime_config["--pretrained_model_name_or_path"], "krea/Krea-2-Raw")
+            self.assertEqual(
+                runtime_config["--pretrained_transformer_model_name_or_path"],
+                "krea/Krea-2-Turbo",
+            )
+            self.assertEqual(runtime_config["--pretrained_transformer_subfolder"], "transformer")
+            self.assertEqual(runtime_config["--model_flavour"], "turbo")
+            self.assertFalse(runtime_config["--sapiens2_identity_anchor_enabled"])
+            self.assertFalse(runtime_config["--sapiens2_dense_anchor_enabled"])
+            self.assertFalse(runtime_config["--crepa_enabled"])
+            self.assertFalse(runtime_config["--urepa_enabled"])
+            self.assertTrue(trainer.config.checkpoint_inference_skip_auxiliary_state)
+
     def test_checkpoint_runtime_creates_distillation_modules_before_peft(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             trainer = MagicMock()
@@ -104,6 +158,42 @@ class TestCheckpointInferenceWorker(unittest.TestCase):
         self.assertEqual(seed, 7)
         self.assertEqual(runtime.trainer.config.validation_resolution, "512,768x512")
         self.assertEqual(runtime.trainer.validation.validation_resolutions, [(512, 512), (768, 512)])
+
+    def test_generate_forwards_lora_strength_and_records_effective_value(self) -> None:
+        runtime = object.__new__(CheckpointInferenceRuntime)
+        runtime.checkpoint_name = "checkpoint-100"
+        runtime.trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                validation_seed=42,
+                validation_num_inference_steps=8,
+                validation_guidance=0.0,
+                validation_resolution="1024x1024",
+                model_flavour="turbo",
+            ),
+            validation=MagicMock(),
+        )
+        runtime.trainer.validation.validate_prompt.return_value = (
+            {},
+            {"custom_001": [Image.new("RGB", (8, 8))]},
+            {},
+            {},
+        )
+        runtime._prepare_prompt = MagicMock()
+        runtime._save_media = MagicMock(return_value={"filename": "output.png"})
+
+        runtime.generate(
+            [{"shortname": "custom_001", "prompt": "a prompt"}],
+            filename_style="compact",
+            settings={"lora_strength": -3.25},
+            progress_callback=MagicMock(),
+            abort_callback=lambda: False,
+        )
+
+        self.assertEqual(
+            runtime.trainer.validation.validate_prompt.call_args.kwargs["adapter_strength"],
+            -3.25,
+        )
+        self.assertEqual(runtime._save_media.call_args.kwargs["settings"]["lora_strength"], -3.25)
 
     def test_streaming_preview_writes_current_frame_and_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -237,7 +327,7 @@ class TestCheckpointInferenceWorker(unittest.TestCase):
                         "data": {
                             "prompt_entries": [{"shortname": "custom", "prompt": "custom prompt"}],
                             "filename_style": "prompt",
-                            "settings": {"seed": 7},
+                            "settings": {"seed": 7, "lora_strength": -4.0},
                         },
                     },
                     {"command": "inference_unload"},
@@ -250,6 +340,7 @@ class TestCheckpointInferenceWorker(unittest.TestCase):
             self.assertEqual(result["completed_prompts"], 2)
             self.assertEqual(runtime.generate.call_count, 2)
             self.assertEqual(runtime.generate.call_args_list[1].kwargs["filename_style"], "prompt")
+            self.assertEqual(runtime.generate.call_args_list[1].kwargs["settings"]["lora_strength"], -4.0)
             self.assertTrue(runtime_class.call_args.kwargs["streaming_preview"])
             runtime.close.assert_called_once()
 

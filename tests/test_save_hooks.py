@@ -124,6 +124,18 @@ class SaveHookManagerTests(unittest.TestCase):
 
         self.assertEqual([state], loaded)
 
+    def test_checkpoint_inference_can_skip_training_only_auxiliary_state(self):
+        loaded = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = {"sapiens2": {"last_optimizer_step": 176}}
+            (Path(directory) / "auxiliary_state.json").write_text(json.dumps(state))
+            manager = object.__new__(SaveHookManager)
+            manager.args = SimpleNamespace(checkpoint_inference_skip_auxiliary_state=True)
+            manager.model = SimpleNamespace(load_auxiliary_state_dict=loaded.append)
+            manager._load_auxiliary_state(directory)
+
+        self.assertEqual([], loaded)
+
     def test_missing_auxiliary_state_remains_compatible_with_old_checkpoint(self):
         manager = object.__new__(SaveHookManager)
         manager.model = SimpleNamespace(load_auxiliary_state_dict=Mock())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -64,16 +65,33 @@ class CheckpointInferenceRuntime:
         job_id: str,
         abort_callback,
         streaming_preview: bool = False,
+        settings: dict[str, Any] | None = None,
     ) -> None:
         self.checkpoint_name = checkpoint_name
         self.session_dir = session_dir
         self.job_id = job_id
         self.trainer: Trainer | None = None
         self.embed_cache: TextEmbeddingCache | None = None
-        self._load(trainer_config, abort_callback, streaming_preview)
+        self._load(trainer_config, abort_callback, streaming_preview, settings or {})
 
-    def _load(self, trainer_config: dict[str, Any], abort_callback, streaming_preview: bool) -> None:
+    def _load(
+        self,
+        trainer_config: dict[str, Any],
+        abort_callback,
+        streaming_preview: bool,
+        settings: dict[str, Any] | None = None,
+    ) -> None:
         config = dict(trainer_config)
+        for name in (
+            "pretrained_model_name_or_path",
+            "pretrained_transformer_model_name_or_path",
+            "model_flavour",
+        ):
+            value = (settings or {}).get(name)
+            if value is not None and value.strip():
+                config[f"--{name}"] = value.strip()
+        if config.get("--pretrained_transformer_model_name_or_path"):
+            config["--pretrained_transformer_subfolder"] = "transformer"
         config.update(
             {
                 "--resume_from_checkpoint": self.checkpoint_name,
@@ -90,11 +108,16 @@ class CheckpointInferenceRuntime:
                 "--fsdp_enable": False,
                 "--report_to": "none",
                 "--push_to_hub": False,
+                "--sapiens2_identity_anchor_enabled": False,
+                "--sapiens2_dense_anchor_enabled": False,
+                "--crepa_enabled": False,
+                "--urepa_enabled": False,
                 "__skip_config_fallback__": True,
             }
         )
         trainer = Trainer(config=config, job_id=self.job_id, exit_on_error=True)
         self.trainer = trainer
+        trainer.config.checkpoint_inference_skip_auxiliary_state = True
         trainer.config.should_abort = abort_callback
         trainer._external_abort_checker = abort_callback
         if streaming_preview:
@@ -330,6 +353,12 @@ class CheckpointInferenceRuntime:
         validation = self.trainer.validation
         results: list[dict[str, Any]] = []
         seed = self._apply_settings(settings)
+        try:
+            lora_strength = float(settings.get("lora_strength", 1.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("lora_strength must be a number between -5 and 5.") from exc
+        if not math.isfinite(lora_strength) or not -5.0 <= lora_strength <= 5.0:
+            raise ValueError("lora_strength must be a finite number between -5 and 5.")
 
         for entry_index, entry in enumerate(entries):
             if abort_callback():
@@ -341,7 +370,7 @@ class CheckpointInferenceRuntime:
                 prompt,
                 shortname,
                 validation_type="checkpoint",
-                adapter_strength=entry.get("adapter_strength"),
+                adapter_strength=lora_strength,
                 cache_shortname=shortname,
                 bbox_entities=entry.get("bbox_entities"),
                 bbox_keyframes=entry.get("bbox_keyframes"),
@@ -353,6 +382,7 @@ class CheckpointInferenceRuntime:
                 "seed": seed,
                 "num_inference_steps": self.trainer.config.validation_num_inference_steps,
                 "guidance_scale": self.trainer.config.validation_guidance,
+                "lora_strength": lora_strength,
                 "validation_resolution": self.trainer.config.validation_resolution,
             }
             for media_index, media in enumerate(prompt_media):
@@ -438,6 +468,7 @@ def run_checkpoint_inference(config) -> dict[str, Any]:
                 job_id=payload["job_id"],
                 abort_callback=config.should_abort,
                 streaming_preview=streaming_preview,
+                settings=settings,
             )
             update_state(status="running", loaded_checkpoint=checkpoint_name)
 

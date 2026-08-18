@@ -3294,10 +3294,36 @@ class Validation:
         pipeline = getattr(self.model, "pipeline", None)
         self._active_validation_adapter_run = adapter_run
         try:
-            with self._temporary_validation_adapter_specs(adapter_run, adapters, pipeline):
-                yield
+            with self._temporary_validation_pipeline_overrides(adapter_run, pipeline):
+                with self._temporary_validation_adapter_specs(adapter_run, adapters, pipeline):
+                    yield
         finally:
             self._active_validation_adapter_run = None
+
+    @contextmanager
+    def _temporary_validation_pipeline_overrides(self, adapter_run: ValidationAdapterRun, pipeline):
+        provider = getattr(self.model, "validation_adapter_pipeline_overrides", None)
+        overrides = provider(adapter_run) if callable(provider) else {}
+        if not overrides or pipeline is None or getattr(pipeline, "config", None) is None:
+            yield
+            return
+
+        config = pipeline.config
+        previous = {name: getattr(config, name, None) for name in overrides}
+
+        def apply(values):
+            register = getattr(pipeline, "register_to_config", None)
+            if callable(register):
+                register(**values)
+                return
+            for name, value in values.items():
+                setattr(config, name, value)
+
+        apply(overrides)
+        try:
+            yield
+        finally:
+            apply(previous)
 
     @contextmanager
     def _temporary_validation_stage_adapters(self, pipeline, target_stage: str | Sequence[str] | None):
@@ -3473,6 +3499,16 @@ class Validation:
         adapter_components: list[str | None] = []
         for idx, adapter in enumerate(adapters):
             adapter_name = self._next_adapter_name(adapter_run, adapter, idx, adapter_names)
+            adapter_names.append(adapter_name)
+            adapter_scales.append(adapter.strength)
+            adapter_components.append(self._validation_adapter_component(adapter))
+        target_states = self._snapshot_validation_adapter_target_states(
+            pipeline,
+            adapter_names,
+            adapter_scales,
+            adapter_components,
+        )
+        for adapter, adapter_name in zip(adapters, adapter_names):
             load_kwargs = {"adapter_name": adapter_name}
             if adapter.weight_name:
                 load_kwargs["weight_name"] = adapter.weight_name
@@ -3485,15 +3521,6 @@ class Validation:
             except Exception as exc:  # pragma: no cover - defensive log
                 logger.error("Failed to load validation adapter '%s': %s", adapter.location, exc)
                 raise
-            adapter_names.append(adapter_name)
-            adapter_scales.append(adapter.strength)
-            adapter_components.append(self._validation_adapter_component(adapter))
-        target_states = self._snapshot_validation_adapter_target_states(
-            pipeline,
-            adapter_names,
-            adapter_scales,
-            adapter_components,
-        )
         self._set_validation_adapter_weights(pipeline, adapter_names, adapter_scales, adapter_components, target_states)
         try:
             yield
