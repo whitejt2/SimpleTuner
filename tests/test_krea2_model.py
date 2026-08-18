@@ -14,6 +14,7 @@ from simpletuner.helpers.models.krea2.quantized_loading import _decode_comfy_qua
 from simpletuner.helpers.models.krea2.transformer import Krea2Attention, _krea2_rope_freqs_dtype
 from simpletuner.helpers.models.registry import ModelRegistry
 from simpletuner.helpers.training.tread import TREADRouter
+from simpletuner.helpers.training.validation_adapters import ValidationAdapterRun
 
 
 class FakeKrea2Transformer:
@@ -47,6 +48,14 @@ class Krea2VendoredModelTests(unittest.TestCase):
         registry_entry = ModelRegistry.get("krea2")
         model_class = registry_entry.get_real_class() if hasattr(registry_entry, "get_real_class") else registry_entry
         self.assertIs(model_class, Krea2)
+
+    def test_turbo_validation_adapter_requests_distilled_pipeline_schedule(self):
+        model = object.__new__(Krea2)
+        model.config = SimpleNamespace(validation_adapter_model_flavour="turbo")
+        run = ValidationAdapterRun(label="turbo", slug="turbo", adapters=tuple(), is_base=False)
+
+        self.assertEqual({"is_distilled": True}, model.validation_adapter_pipeline_overrides(run))
+        self.assertEqual({}, model.validation_adapter_pipeline_overrides(ValidationAdapterRun.base()))
 
     def test_krea2_reference_latents_config_field_is_parseable(self):
         from simpletuner.helpers.configuration.cmd_args import get_argument_parser
@@ -236,6 +245,93 @@ class Krea2VendoredModelTests(unittest.TestCase):
             },
         )
         self.assertEqual(_infer_krea2_lora_target_modules(normalized), ["transformer_blocks.1.attn.to_v"])
+
+    def test_lora_loader_translates_all_external_krea2_root_modules(self):
+        state_dict = {
+            "diffusion_model.first.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.tmlp.0.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.tmlp.2.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.tproj.1.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.txtmlp.1.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.txtmlp.3.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.txtfusion.projector.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.last.linear.lora_A.weight": torch.ones(2, 4),
+            "diffusion_model.last.modulation.lin.lora_A.weight": torch.ones(2, 4),
+        }
+
+        normalized, prefix = _normalize_krea2_lora_state_dict(state_dict)
+
+        self.assertEqual(prefix, "diffusion_model")
+        self.assertEqual(
+            list(normalized),
+            [
+                "img_in.lora_A.weight",
+                "time_embed.linear_1.lora_A.weight",
+                "time_embed.linear_2.lora_A.weight",
+                "time_mod_proj.lora_A.weight",
+                "txt_in.linear_1.lora_A.weight",
+                "txt_in.linear_2.lora_A.weight",
+                "text_fusion.projector.lora_A.weight",
+                "final_layer.linear.lora_A.weight",
+                "final_layer.scale_shift_table.lora_A.weight",
+            ],
+        )
+
+    def test_lora_loader_targets_external_final_modulation_parameter(self):
+        transformer = Krea2Transformer2DModel(
+            in_channels=4,
+            num_layers=1,
+            attention_head_dim=6,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            intermediate_size=8,
+            timestep_embed_dim=8,
+            text_hidden_dim=6,
+            num_text_layers=1,
+            text_num_attention_heads=1,
+            text_num_key_value_heads=1,
+            text_intermediate_size=8,
+            num_layerwise_text_blocks=1,
+            num_refiner_text_blocks=0,
+            axes_dims_rope=(2, 2, 2),
+        )
+        state_dict = {
+            "diffusion_model.last.modulation.lin.lora_A.weight": torch.ones(2, 6),
+            "diffusion_model.last.modulation.lin.lora_B.weight": torch.ones(2, 2),
+            "diffusion_model.last.linear.lora_A.weight": torch.full((2, 6), 2.0),
+            "diffusion_model.last.linear.lora_B.weight": torch.full((4, 2), 3.0),
+        }
+
+        Krea2LoraLoaderMixin.load_lora_into_transformer(
+            state_dict,
+            transformer=transformer,
+            adapter_name="krea2_turbo",
+        )
+
+        self.assertEqual(
+            transformer.peft_config["krea2_turbo"].target_parameters,
+            ["final_layer.scale_shift_table"],
+        )
+        loaded = transformer.state_dict()
+        self.assertTrue(torch.equal(loaded["final_layer.lora_A.krea2_turbo.weight"], state_dict["diffusion_model.last.modulation.lin.lora_A.weight"]))
+        self.assertTrue(torch.equal(loaded["final_layer.lora_B.krea2_turbo.weight"], state_dict["diffusion_model.last.modulation.lin.lora_B.weight"]))
+        self.assertTrue(torch.equal(loaded["final_layer.base_layer.linear.lora_A.krea2_turbo.weight"], state_dict["diffusion_model.last.linear.lora_A.weight"]))
+        self.assertTrue(torch.equal(loaded["final_layer.base_layer.linear.lora_B.krea2_turbo.weight"], state_dict["diffusion_model.last.linear.lora_B.weight"]))
+
+        class TinyPipeline(Krea2LoraLoaderMixin):
+            _lora_loadable_modules = ["transformer"]
+
+            def __init__(self, transformer):
+                self.transformer = transformer
+
+        TinyPipeline(transformer).delete_adapters(["krea2_turbo"])
+        self.assertFalse(hasattr(transformer.final_layer, "base_layer"))
+        Krea2LoraLoaderMixin.load_lora_into_transformer(
+            state_dict,
+            transformer=transformer,
+            adapter_name="krea2_turbo_ema",
+        )
+        self.assertIn("krea2_turbo_ema", transformer.peft_config)
 
     def test_lora_loader_injects_external_krea2_adapter_with_requested_name(self):
         transformer = Krea2Transformer2DModel(

@@ -33,8 +33,19 @@ if is_torch_version(">=", "1.9.0"):
 
 TRANSFORMER_NAME = "transformer"
 KREA2_LORA_TRANSFORMER_PREFIXES = ("transformer", "diffusion_model")
-KREA2_EXTERNAL_LORA_MODULE_MAP = (
+KREA2_EXTERNAL_LORA_ROOT_MAP = (
+    ("first.", "img_in."),
+    ("tmlp.0.", "time_embed.linear_1."),
+    ("tmlp.2.", "time_embed.linear_2."),
+    ("tproj.1.", "time_mod_proj."),
+    ("txtmlp.1.", "txt_in.linear_1."),
+    ("txtmlp.3.", "txt_in.linear_2."),
+    ("last.modulation.lin.", "final_layer.scale_shift_table."),
+    ("last.linear.", "final_layer.linear."),
+    ("txtfusion.", "text_fusion."),
     ("blocks.", "transformer_blocks."),
+)
+KREA2_EXTERNAL_LORA_MODULE_MAP = (
     (".attn.wq.", ".attn.to_q."),
     (".attn.wk.", ".attn.to_k."),
     (".attn.wv.", ".attn.to_v."),
@@ -68,11 +79,11 @@ def _normalize_krea2_lora_state_dict(
 def _translate_krea2_lora_module_key(key: str) -> str:
     """Map external KREA LoRA module names onto SimpleTuner's KREA2 module graph."""
     translated = key
+    for old, new in KREA2_EXTERNAL_LORA_ROOT_MAP:
+        if translated.startswith(old):
+            translated = translated.replace(old, new, 1)
+            break
     for old, new in KREA2_EXTERNAL_LORA_MODULE_MAP:
-        if old == "blocks.":
-            if translated.startswith(old):
-                translated = translated.replace(old, new, 1)
-            continue
         translated = translated.replace(old, new)
     return translated
 
@@ -88,6 +99,52 @@ def _infer_krea2_lora_target_modules(state_dict: dict[str, torch.Tensor]) -> lis
     return list(target_modules)
 
 
+def _rewrite_krea2_parameter_lora_state_dict(
+    state_dict: dict[str, torch.Tensor],
+    target_parameters: list[str],
+) -> dict[str, torch.Tensor]:
+    """Match PEFT's ParamWrapper state paths without changing the external adapter format."""
+    if not target_parameters:
+        return state_dict
+
+    rewritten_state_dict: dict[str, torch.Tensor] = {}
+    parameter_parents = {target.rsplit(".", 1)[0]: target for target in target_parameters}
+    for key, value in state_dict.items():
+        rewritten = key
+        for parent, parameter_target in parameter_parents.items():
+            if key.startswith(f"{parameter_target}.lora_"):
+                rewritten = f"{parent}.{key[len(parameter_target) + 1:]}"
+                break
+            if key.startswith(f"{parent}."):
+                rewritten = f"{parent}.base_layer.{key[len(parent) + 1:]}"
+                break
+        rewritten_state_dict[rewritten] = value
+    return rewritten_state_dict
+
+
+def _unwrap_empty_krea2_peft_layers(transformer) -> None:
+    """Restore canonical module paths after temporary adapters are deleted."""
+    try:
+        from peft.tuners.tuners_utils import BaseTunerLayer
+    except ImportError:
+        return
+
+    for name, module in sorted(transformer.named_modules(), key=lambda item: item[0].count("."), reverse=True):
+        if not name or not isinstance(module, BaseTunerLayer):
+            continue
+        adapter_names: set[str] = set()
+        for attr_name in (*getattr(module, "adapter_layer_names", ()), *getattr(module, "other_param_names", ())):
+            container = getattr(module, attr_name, None)
+            if hasattr(container, "keys"):
+                adapter_names.update(container.keys())
+        if adapter_names:
+            continue
+        parent_name, _, child_name = name.rpartition(".")
+        parent = transformer.get_submodule(parent_name) if parent_name else transformer
+        if getattr(parent, child_name, None) is module:
+            setattr(parent, child_name, module.get_base_layer())
+
+
 def _unwrap_krea2_lora_transformer(transformer):
     """Return the real KREA2 module when validation hands us a compiled wrapper."""
     return getattr(transformer, "_orig_mod", transformer)
@@ -97,7 +154,7 @@ def _align_krea2_lora_state_dict_to_transformer(
     state_dict: dict[str, torch.Tensor],
     target_modules: list[str],
     transformer,
-) -> tuple[dict[str, torch.Tensor], list[str]]:
+) -> tuple[dict[str, torch.Tensor], list[str], list[str]]:
     """Rewrite LoRA keys to the live transformer module names PEFT will inspect.
 
     PEFT 0.19 uses state-dict module names, not only ``target_modules``, when a
@@ -108,12 +165,18 @@ def _align_krea2_lora_state_dict_to_transformer(
     """
     try:
         live_module_names = [name for name, _ in transformer.named_modules() if name]
+        live_parameter_names = [name for name, _ in transformer.named_parameters() if name]
     except Exception:
-        return state_dict, target_modules
+        return state_dict, target_modules, []
 
     live_module_set = set(live_module_names)
-    if target_modules and all(target in live_module_set for target in target_modules):
-        return state_dict, target_modules
+    live_parameter_set = set(live_parameter_names)
+    if target_modules and all(target in live_module_set or target in live_parameter_set for target in target_modules):
+        return (
+            state_dict,
+            [target for target in target_modules if target in live_module_set],
+            [target for target in target_modules if target in live_parameter_set],
+        )
 
     remap: dict[str, str] = {}
     ambiguous: dict[str, list[str]] = {}
@@ -121,8 +184,11 @@ def _align_krea2_lora_state_dict_to_transformer(
         if target in live_module_set:
             remap[target] = target
             continue
+        if target in live_parameter_set:
+            remap[target] = target
+            continue
         suffix = f".{target}"
-        matches = [name for name in live_module_names if name.endswith(suffix)]
+        matches = [name for name in (*live_module_names, *live_parameter_names) if name.endswith(suffix)]
         if len(matches) == 1:
             remap[target] = matches[0]
         elif len(matches) > 1:
@@ -142,7 +208,11 @@ def _align_krea2_lora_state_dict_to_transformer(
         )
 
     if all(remap[target] == target for target in target_modules):
-        return state_dict, target_modules
+        return (
+            state_dict,
+            [target for target in target_modules if target in live_module_set],
+            [target for target in target_modules if target in live_parameter_set],
+        )
 
     aligned_state_dict: dict[str, torch.Tensor] = {}
     for key, value in state_dict.items():
@@ -154,7 +224,12 @@ def _align_krea2_lora_state_dict_to_transformer(
                 break
         aligned_state_dict[rewritten] = value
 
-    return aligned_state_dict, list(dict.fromkeys(remap[target] for target in target_modules))
+    aligned_targets = list(dict.fromkeys(remap[target] for target in target_modules))
+    return (
+        aligned_state_dict,
+        [target for target in aligned_targets if target in live_module_set],
+        [target for target in aligned_targets if target in live_parameter_set],
+    )
 
 
 class Krea2LoraLoaderMixin(LoraBaseMixin):
@@ -164,6 +239,12 @@ class Krea2LoraLoaderMixin(LoraBaseMixin):
 
     _lora_loadable_modules = ["transformer"]
     transformer_name = TRANSFORMER_NAME
+
+    def delete_adapters(self, adapter_names: list[str] | str):
+        super().delete_adapters(adapter_names)
+        transformer = getattr(self, self.transformer_name, None)
+        if transformer is not None:
+            _unwrap_empty_krea2_peft_layers(_unwrap_krea2_lora_transformer(transformer))
 
     @classmethod
     @validate_hf_hub_args
@@ -321,7 +402,7 @@ class Krea2LoraLoaderMixin(LoraBaseMixin):
                 "Could not infer KREA2 LoRA target modules from the adapter state dict. "
                 "Expected keys ending in .lora_A.weight and .lora_B.weight."
             )
-        state_dict, target_modules = _align_krea2_lora_state_dict_to_transformer(
+        state_dict, target_modules, target_parameters = _align_krea2_lora_state_dict_to_transformer(
             state_dict,
             target_modules,
             transformer,
@@ -334,6 +415,8 @@ class Krea2LoraLoaderMixin(LoraBaseMixin):
 
         lora_config_kwargs = get_peft_kwargs(rank, network_alpha_dict=None, peft_state_dict=state_dict)
         lora_config_kwargs["target_modules"] = target_modules
+        if target_parameters:
+            lora_config_kwargs["target_parameters"] = target_parameters
         if "use_dora" in lora_config_kwargs:
             if lora_config_kwargs["use_dora"] and is_peft_version("<", "0.9.0"):
                 raise ValueError(
@@ -365,6 +448,7 @@ class Krea2LoraLoaderMixin(LoraBaseMixin):
 
         try:
             inject_adapter_in_model(lora_config, transformer, adapter_name=adapter_name, **peft_kwargs)
+            state_dict = _rewrite_krea2_parameter_lora_state_dict(state_dict, target_parameters)
             incompatible_keys = set_peft_model_state_dict(transformer, state_dict, adapter_name, **peft_kwargs)
             if incompatible_keys is not None:
                 logger.info(f"Loaded KREA2 LoRA with incompatible keys: {incompatible_keys}")

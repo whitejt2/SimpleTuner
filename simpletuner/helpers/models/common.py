@@ -1420,6 +1420,10 @@ class ModelFoundation(ABC):
         """
         return None
 
+    def validation_adapter_pipeline_overrides(self, adapter_run) -> Dict[str, Any]:
+        """Return temporary pipeline config values for one validation-adapter run."""
+        return {}
+
     def supports_grounding(self) -> bool:
         """Returns True when the model supports spatial grounding annotations."""
         val = getattr(self.config, "max_grounding_entities", 0)
