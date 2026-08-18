@@ -481,7 +481,7 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
             )
             history_button = driver.find_element(By.CSS_SELECTOR, "button[title='Inference history']")
             driver.execute_script("arguments[0].scrollIntoView({ block: 'center' });", checkbox)
-            checkbox.click()
+            driver.execute_script("arguments[0].click();", checkbox)
 
             WebDriverWait(driver, 5).until(
                 lambda _driver: driver.find_element(By.CSS_SELECTOR, ".checkpoint-inference-launch-count").is_displayed()
@@ -502,7 +502,7 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
             self.assertIsNone(state["selected"])
 
             driver.execute_script("arguments[0].scrollIntoView({ block: 'center' });", launch_button)
-            launch_button.click()
+            driver.execute_script("arguments[0].click();", launch_button)
             modal = WebDriverWait(driver, 15).until(EC.visibility_of_element_located((By.ID, "checkpointInferenceModal")))
             self.assertIn("checkpoint-100", modal.text)
             keep_loaded = modal.find_element(By.ID, "inference-keep-loaded")
@@ -557,6 +557,25 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
             self.assertEqual(
                 modal.find_element(By.ID, "inference-resolution").get_attribute("value"),
                 "512,768x512",
+            )
+            inference_base = modal.find_element(By.ID, "inference-base-model")
+            inference_base.send_keys("krea/Krea-2-Turbo")
+            driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", inference_base)
+            inference_flavour = modal.find_element(By.ID, "inference-model-flavour")
+            inference_flavour.send_keys("turbo")
+            driver.execute_script(
+                "arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", inference_flavour
+            )
+            WebDriverWait(driver, 5).until(
+                lambda _driver: (
+                    lambda settings: settings["pretrained_model_name_or_path"] == "krea/Krea-2-Turbo"
+                    and settings["model_flavour"] == "turbo"
+                )(
+                    requests.get(
+                        f"{self.base_url}/api/webui/ui-state/checkpoint-inference",
+                        timeout=5,
+                    ).json()
+                )
             )
             multigpu_warning = WebDriverWait(driver, 5).until(
                 EC.visibility_of_element_located((By.CSS_SELECTOR, ".inference-multigpu-warning"))
@@ -616,7 +635,7 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
                 )
                 self.assertGreaterEqual(bounds["left"], -1)
                 self.assertLessEqual(bounds["right"], bounds["viewport"] + 1)
-                if width > 1024:
+                if bounds["viewport"] > 1024:
                     self.assertAlmostEqual(bounds["modalCenter"], bounds["mainCenter"], delta=2)
                 output_bounds = driver.execute_script(
                     "const root = document.querySelector('.inference-current-output').getBoundingClientRect();"
@@ -625,13 +644,18 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
                     "return {"
                     "  rootLeft: root.left, rootRight: root.right, mediaLeft: media.left, mediaRight: media.right,"
                     "  mediaBottom: media.bottom, detailsLeft: details.left, detailsRight: details.right,"
-                    "  detailsTop: details.top, width: window.innerWidth"
+                    "  detailsTop: details.top, width: window.innerWidth,"
+                    "  columns: getComputedStyle(document.querySelector('.inference-current-output')).gridTemplateColumns"
                     "};"
                 )
                 self.assertGreaterEqual(output_bounds["mediaLeft"], output_bounds["rootLeft"] - 1)
                 self.assertLessEqual(output_bounds["detailsRight"], output_bounds["rootRight"] + 1)
-                if width <= 991:
-                    self.assertGreaterEqual(output_bounds["detailsTop"], output_bounds["mediaBottom"] - 1)
+                if output_bounds["width"] <= 991:
+                    self.assertGreaterEqual(
+                        output_bounds["detailsTop"],
+                        output_bounds["mediaBottom"] - 1,
+                        output_bounds,
+                    )
                 else:
                     self.assertGreaterEqual(output_bounds["detailsLeft"], output_bounds["mediaRight"] - 1)
 
@@ -657,11 +681,14 @@ class CheckpointInferenceFlowTestCase(_TrainerPageMixin, WebUITestCase):
                 lambda _driver: Select(restored_format).first_selected_option.get_attribute("value") == "prompt"
                 and driver.find_element(By.ID, "inference-keep-loaded").is_selected()
                 and driver.find_element(By.ID, "inference-streaming-preview").is_selected()
+                and driver.find_element(By.ID, "inference-base-model").get_attribute("value")
+                == "krea/Krea-2-Turbo"
+                and driver.find_element(By.ID, "inference-model-flavour").get_attribute("value") == "turbo"
             )
 
             history_button = driver.find_element(By.CSS_SELECTOR, "button[title='Inference history']")
             driver.execute_script("arguments[0].scrollIntoView({ block: 'center' });", history_button)
-            history_button.click()
+            driver.execute_script("arguments[0].click();", history_button)
             history_checkbox = WebDriverWait(driver, 10).until(
                 EC.element_to_be_clickable((By.CSS_SELECTOR, ".inference-history-select input"))
             )

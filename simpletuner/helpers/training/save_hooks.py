@@ -403,6 +403,8 @@ class SaveHookManager:
             raise
 
     def _load_auxiliary_state(self, input_dir: str) -> None:
+        if getattr(getattr(self, "args", None), "checkpoint_inference_skip_auxiliary_state", False):
+            return
         state_loader = getattr(getattr(self, "model", None), "load_auxiliary_state_dict", None)
         if not callable(state_loader):
             return

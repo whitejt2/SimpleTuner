@@ -27,7 +27,11 @@ class CheckpointInferenceRoutesTestCase(_WebUIBaseTestCase, unittest.TestCase):
                     "settings": {
                         "seed": 12,
                         "num_inference_steps": 20,
+                        "lora_strength": -2.5,
                         "validation_resolution": "512,768x512",
+                        "pretrained_model_name_or_path": "krea/Krea-2-Turbo",
+                        "pretrained_transformer_model_name_or_path": "krea/Krea-2-Turbo",
+                        "model_flavour": "turbo",
                     },
                 },
             )
@@ -38,8 +42,58 @@ class CheckpointInferenceRoutesTestCase(_WebUIBaseTestCase, unittest.TestCase):
         self.assertTrue(start.call_args.kwargs["streaming_preview"])
         self.assertEqual(
             start.call_args.kwargs["settings"],
-            {"seed": 12, "num_inference_steps": 20, "validation_resolution": "512,768x512"},
+            {
+                "seed": 12,
+                "num_inference_steps": 20,
+                "lora_strength": -2.5,
+                "validation_resolution": "512,768x512",
+                "pretrained_model_name_or_path": "krea/Krea-2-Turbo",
+                "pretrained_transformer_model_name_or_path": "krea/Krea-2-Turbo",
+                "model_flavour": "turbo",
+            },
         )
+
+    def test_lora_strength_defaults_to_one(self) -> None:
+        with patch.object(CHECKPOINT_INFERENCE_SERVICE, "start", return_value={"status": "loading"}) as start:
+            response = self.client.post(
+                "/api/checkpoints/inference/start",
+                json={
+                    "environment": "test",
+                    "checkpoint_names": ["checkpoint-100"],
+                    "custom_prompts": ["a prompt"],
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(start.call_args.kwargs["settings"]["lora_strength"], 1.0)
+
+    def test_invalid_lora_strength_is_rejected(self) -> None:
+        for value in (-5.01, 5.01, "NaN", "Infinity", "not-a-number"):
+            with self.subTest(value=value):
+                response = self.client.post(
+                    "/api/checkpoints/inference/start",
+                    json={
+                        "environment": "test",
+                        "checkpoint_names": ["checkpoint-100"],
+                        "custom_prompts": ["a prompt"],
+                        "settings": {"lora_strength": value},
+                    },
+                )
+
+                self.assertEqual(response.status_code, 422)
+
+    def test_start_inference_rejects_non_string_model_override(self) -> None:
+        response = self.client.post(
+            "/api/checkpoints/inference/start",
+            json={
+                "environment": "test",
+                "checkpoint_names": ["checkpoint-100"],
+                "custom_prompts": ["a prompt"],
+                "settings": {"pretrained_model_name_or_path": 123},
+            },
+        )
+
+        self.assertEqual(response.status_code, 422)
 
     def test_empty_checkpoint_selection_is_rejected(self) -> None:
         response = self.client.post(

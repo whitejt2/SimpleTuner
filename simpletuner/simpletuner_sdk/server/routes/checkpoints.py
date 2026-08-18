@@ -64,7 +64,11 @@ class InferenceSettings(BaseModel):
     seed: Optional[int] = None
     num_inference_steps: Optional[int] = Field(None, ge=1, le=1000)
     guidance_scale: Optional[float] = Field(None, ge=0, le=100)
+    lora_strength: float = Field(1.0, ge=-5.0, le=5.0, allow_inf_nan=False)
     validation_resolution: Optional[str] = Field(None, min_length=1, max_length=256)
+    pretrained_model_name_or_path: Optional[str] = Field(None, min_length=1, max_length=1024, strict=True)
+    pretrained_transformer_model_name_or_path: Optional[str] = Field(None, min_length=1, max_length=1024, strict=True)
+    model_flavour: Optional[str] = Field(None, min_length=1, max_length=128, strict=True)
 
 
 class StartInferenceRequest(BaseModel):

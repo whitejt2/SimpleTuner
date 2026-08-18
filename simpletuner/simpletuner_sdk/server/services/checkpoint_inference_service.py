@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import uuid
@@ -72,6 +73,19 @@ class CheckpointInferenceService:
         if field is None:
             raise RuntimeError(f"Configuration field '{name}' is not registered.")
         return field.default_value
+
+    @staticmethod
+    def _normalise_inference_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
+        normalised = dict(settings or {})
+        raw_strength = normalised.get("lora_strength", 1.0)
+        try:
+            lora_strength = float(raw_strength)
+        except (TypeError, ValueError) as exc:
+            raise CheckpointInferenceServiceError("lora_strength must be a number between -5 and 5.") from exc
+        if not math.isfinite(lora_strength) or not -5.0 <= lora_strength <= 5.0:
+            raise CheckpointInferenceServiceError("lora_strength must be a finite number between -5 and 5.")
+        normalised["lora_strength"] = lora_strength
+        return normalised
 
     @classmethod
     def _unsupported_multigpu_modes(cls, config: dict[str, Any]) -> list[str]:
@@ -310,6 +324,20 @@ class CheckpointInferenceService:
                 status.HTTP_409_CONFLICT,
             )
 
+        settings = self._normalise_inference_settings(settings)
+        for name in (
+            "pretrained_model_name_or_path",
+            "pretrained_transformer_model_name_or_path",
+            "model_flavour",
+        ):
+            value = settings.get(name)
+            if value is not None:
+                value = value.strip()
+                if value:
+                    settings[name] = value
+                else:
+                    settings.pop(name)
+
         config, output_dir = self._load_environment(environment)
         validation_resolutions = self._inference_resolutions(config, settings)
         manager = CheckpointManager(str(output_dir))
@@ -471,6 +499,7 @@ class CheckpointInferenceService:
         filename_style: str | None,
         settings: dict[str, Any],
     ) -> dict[str, Any]:
+        settings = self._normalise_inference_settings(settings)
         state = self.status(environment, session_id)
         if state.get("status") != "loaded":
             raise CheckpointInferenceServiceError(

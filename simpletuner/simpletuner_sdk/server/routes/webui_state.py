@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from simpletuner.simpletuner_sdk.server.services.cloud.auth.middleware import get_current_user
 from simpletuner.simpletuner_sdk.server.services.cloud.auth.models import User
@@ -572,6 +572,9 @@ class CheckpointInferenceSettingsPayload(BaseModel):
     filename_style: Literal["descriptive", "compact", "prompt", "content-hash"] = "descriptive"
     keep_loaded: bool = False
     streaming_preview: bool = False
+    pretrained_model_name_or_path: str = Field("", max_length=1024)
+    pretrained_transformer_model_name_or_path: str = Field("", max_length=1024)
+    model_flavour: str = Field("", max_length=128)
 
 
 @router.get("/ui-state/checkpoint-inference")

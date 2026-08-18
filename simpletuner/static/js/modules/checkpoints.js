@@ -54,7 +54,11 @@ if (!window.checkpointsManager) {
                     seed: '',
                     num_inference_steps: '',
                     guidance_scale: '',
-                    validation_resolution: ''
+                    lora_strength: 1,
+                    validation_resolution: '',
+                    pretrained_model_name_or_path: '',
+                    pretrained_transformer_model_name_or_path: '',
+                    model_flavour: ''
                 },
                 session: null,
                 interactivePrompt: '',
@@ -502,6 +506,9 @@ if (!window.checkpointsManager) {
                     this.inference.form.filename_style = data.filename_style;
                     this.inference.form.keep_loaded = data.keep_loaded;
                     this.inference.form.streaming_preview = data.streaming_preview;
+                    this.inference.form.pretrained_model_name_or_path = data.pretrained_model_name_or_path || '';
+                    this.inference.form.pretrained_transformer_model_name_or_path = data.pretrained_transformer_model_name_or_path || '';
+                    this.inference.form.model_flavour = data.model_flavour || '';
                 } catch (error) {
                     console.error('Failed to load checkpoint inference settings:', error);
                 }
@@ -515,7 +522,10 @@ if (!window.checkpointsManager) {
                         body: JSON.stringify({
                             filename_style: this.inference.form.filename_style,
                             keep_loaded: this.inference.form.keep_loaded,
-                            streaming_preview: this.inference.form.streaming_preview
+                            streaming_preview: this.inference.form.streaming_preview,
+                            pretrained_model_name_or_path: this.inference.form.pretrained_model_name_or_path.trim(),
+                            pretrained_transformer_model_name_or_path: this.inference.form.pretrained_transformer_model_name_or_path.trim(),
+                            model_flavour: this.inference.form.model_flavour.trim()
                         })
                     });
                     const data = await response.json();
@@ -685,7 +695,14 @@ if (!window.checkpointsManager) {
             },
 
             inferenceSettings() {
-                const settings = {};
+                const rawLoraStrength = this.inference.form.lora_strength;
+                const configuredLoraStrength = rawLoraStrength === '' || rawLoraStrength === null
+                    ? Number.NaN
+                    : Number(rawLoraStrength);
+                const loraStrength = Number.isFinite(configuredLoraStrength)
+                    ? Math.max(-5, Math.min(5, configuredLoraStrength))
+                    : 1;
+                const settings = { lora_strength: loraStrength };
                 if (this.inference.form.seed !== '') settings.seed = Number(this.inference.form.seed);
                 if (this.inference.form.num_inference_steps !== '') {
                     settings.num_inference_steps = Number(this.inference.form.num_inference_steps);
@@ -695,6 +712,15 @@ if (!window.checkpointsManager) {
                 }
                 if (this.inference.form.validation_resolution.trim() !== '') {
                     settings.validation_resolution = this.inference.form.validation_resolution.trim();
+                }
+                if (this.inference.form.pretrained_model_name_or_path.trim() !== '') {
+                    settings.pretrained_model_name_or_path = this.inference.form.pretrained_model_name_or_path.trim();
+                }
+                if (this.inference.form.pretrained_transformer_model_name_or_path.trim() !== '') {
+                    settings.pretrained_transformer_model_name_or_path = this.inference.form.pretrained_transformer_model_name_or_path.trim();
+                }
+                if (this.inference.form.model_flavour.trim() !== '') {
+                    settings.model_flavour = this.inference.form.model_flavour.trim();
                 }
                 return settings;
             },

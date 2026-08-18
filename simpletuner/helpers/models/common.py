@@ -3050,14 +3050,18 @@ class ModelFoundation(ABC):
 
         # Unload main model (transformer/unet)
         if hasattr(self, "model") and self.model is not None:
-            if hasattr(self.model, "to"):
+            if hasattr(self.model, "to") and not self._is_bitsandbytes_model(self.model):
                 self.model.to("meta")
+            elif self._is_bitsandbytes_model(self.model):
+                logger.info("Main model is bitsandbytes-quantized; releasing it without a meta-device move.")
             self.model = None
 
         # Unload controlnet if present
         if hasattr(self, "controlnet") and self.controlnet is not None:
-            if hasattr(self.controlnet, "to"):
+            if hasattr(self.controlnet, "to") and not self._is_bitsandbytes_model(self.controlnet):
                 self.controlnet.to("meta")
+            elif self._is_bitsandbytes_model(self.controlnet):
+                logger.info("ControlNet is bitsandbytes-quantized; releasing it without a meta-device move.")
             self.controlnet = None
 
         # Clear any cached pipelines
