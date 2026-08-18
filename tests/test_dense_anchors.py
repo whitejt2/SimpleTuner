@@ -979,6 +979,50 @@ class DenseAnchorRuntimeTests(unittest.TestCase):
                 self.assertEqual(1.0, metrics[f"sapiens2_dense/task_{task.value}"])
                 self.assertIn(f"sapiens2_dense/{task.value}_loss", metrics)
 
+    def test_teacher_unloads_after_staged_backward_finishes(self):
+        from simpletuner.helpers.training import dense_anchors as dense_anchor_module
+
+        task = DenseTask.NORMAL
+        events = []
+        manager = DifferentiableDenseManager()
+        original_unload = manager.unload
+
+        def record_unload():
+            events.append("unload")
+            original_unload()
+
+        manager.unload = record_unload
+        regularizer = DenseAnchorRegularizer(
+            teacher_manager=manager,
+            tasks=(task,),
+            weight=0.1,
+            decode_mode="tae",
+            keep_loaded=False,
+        )
+        prediction = torch.randn(1, 3, 2, 2, requires_grad=True)
+        original_stage = dense_anchor_module.stage_loss_gradient_at_tensor
+
+        def record_staging(loss, boundary):
+            events.append("stage_start")
+            staged = original_stage(loss, boundary)
+            events.append("stage_end")
+            return staged
+
+        with patch.object(dense_anchor_module, "stage_loss_gradient_at_tensor", side_effect=record_staging):
+            loss, _ = regularizer.compute_loss(
+                task=task,
+                foundation=FakeDenseFoundation(),
+                model_output={"model_prediction": prediction},
+                prepared_batch={
+                    "noisy_latents": torch.zeros_like(prediction),
+                    "sapiens2_dense_targets": {task.value: self._target(task)},
+                },
+                optimizer_step=8,
+            )
+
+        self.assertEqual(["stage_start", "stage_end", "unload"], events)
+        loss.backward()
+
     def test_missing_target_and_nonfinite_loss_fail_loudly_and_unload(self):
         manager = DifferentiableDenseManager()
         regularizer = DenseAnchorRegularizer(teacher_manager=manager, tasks=(DenseTask.NORMAL,))
