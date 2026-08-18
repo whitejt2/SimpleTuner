@@ -187,6 +187,19 @@ class Sapiens2TeacherManagerTests(unittest.TestCase):
         expected = -torch.tensor([0.485, 0.456, 0.406]) / torch.tensor([0.229, 0.224, 0.225])
         torch.testing.assert_close(processed[0, :, 0, 0].float(), expected, rtol=0.01, atol=0.01)
 
+    def test_runtime_input_scale_halves_teacher_shape_without_changing_default(self):
+        model = FakeModel().to(dtype=torch.bfloat16)
+        teacher = Sapiens2PretrainTeacher(model, Sapiens2AssetSpec(), Sapiens2PreprocessSpec())
+        images = torch.zeros(1, 3, 8, 6, dtype=torch.float32, requires_grad=True)
+
+        scaled = teacher.preprocess(images, input_scale=0.5)
+        default = teacher.preprocess(images)
+        scaled.float().sum().backward()
+
+        self.assertEqual((1, 3, 512, 384), tuple(scaled.shape))
+        self.assertEqual((1, 3, 1024, 768), tuple(default.shape))
+        self.assertIsNotNone(images.grad)
+
     def test_same_asset_reuses_one_teacher_and_different_revision_fails_loudly(self):
         harness = LoaderHarness()
         with tempfile.TemporaryDirectory() as cache_dir:

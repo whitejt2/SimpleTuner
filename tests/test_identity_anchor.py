@@ -279,6 +279,15 @@ class IdentityAnchorConfigTests(unittest.TestCase):
         self.assertEqual("tae", config.decode_mode)
         self.assertFalse(config.keep_loaded)
         self.assertEqual(64, config.max_reference_images)
+        self.assertEqual(1.0, config.teacher_input_scale)
+
+    def test_teacher_input_scale_parses_half_scale_and_rejects_out_of_bounds(self):
+        config = IdentityAnchorConfig.from_config({"sapiens2_identity_teacher_input_scale": 0.5})
+
+        self.assertEqual(0.5, config.teacher_input_scale)
+        for value in (0.24, 1.01):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "teacher input scale"):
+                IdentityAnchorConfig.from_config({"sapiens2_identity_teacher_input_scale": value})
 
     def test_enabled_configuration_requires_reference_images(self):
         with self.assertRaisesRegex(ValueError, "reference"):
@@ -602,6 +611,26 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
             "sapiens2_identity/peak_reserved_mb",
         ):
             self.assertIn(key, metrics)
+
+    def test_runtime_teacher_receives_configured_input_scale(self):
+        observed = []
+        original_features = self.teacher.features
+
+        def recording_features(images, *, input_scale=1.0):
+            observed.append(input_scale)
+            return original_features(images, input_scale=input_scale)
+
+        self.teacher.features = recording_features
+        loss, _ = self._regularizer(teacher_input_scale=0.5).compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        loss.backward()
+
+        self.assertEqual([0.5], observed)
 
     def test_tae_decode_is_differentiable_but_keeps_decoder_frozen(self):
         tae = FakeTAE()

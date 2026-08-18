@@ -1,0 +1,67 @@
+[
+  {
+    "audio": {},
+    "audio_caption_fields": [],
+    "cache_dir_text": "{output_dir}/cache/text/{model_family}/{id}",
+    "cache_dir_vae": "{output_dir}/cache/vae/{model_family}/{id}",
+    "caption_strategy": "textfile",
+    "conditioning": [],
+    "conditioning_data": [],
+    "crop": false,
+    "crop_aspect": "square",
+    "crop_style": "random",
+    "dataset_type": "image",
+    "disabled": false,
+    "grounding": {
+      "auto_detect": {
+        "batch_size": 4,
+        "enabled": false,
+        "labels": "",
+        "model": "florence-community/Florence-2-large"
+      },
+      "enabled": false
+    },
+    "hash_filenames": true,
+    "id": "k999lyk",
+    "instance_data_dir": "/home/simpletuner/.simpletuner/datasets/@k999llyk",
+    "metadata_backend": "discovery",
+    "preserve_data_backend_cache": false,
+    "probability": 1,
+    "repeats": 0,
+    "resolution": 1024,
+    "resolution_type": "pixel_area",
+    "timestep_sampling_offset": 0,
+    "type": "local",
+    "video": {}
+  },
+  {
+    "audio": {},
+    "audio_caption_fields": [],
+    "cache_dir": "{output_dir}/cache/text/{model_family}/{id}",
+    "conditioning": [],
+    "conditioning_data": [],
+    "crop_aspect": "square",
+    "crop_style": "random",
+    "dataset_type": "text_embeds",
+    "default": true,
+    "disabled": false,
+    "grounding": {
+      "auto_detect": {
+        "batch_size": 4,
+        "enabled": false,
+        "labels": "",
+        "model": "florence-community/Florence-2-large"
+      },
+      "enabled": false
+    },
+    "hash_filenames": true,
+    "id": "text-embeds",
+    "preserve_data_backend_cache": false,
+    "probability": 1,
+    "repeats": 0,
+    "resolution_type": "pixel",
+    "type": "local",
+    "video": {},
+    "write_batch_size": 128
+  }
+]

@@ -219,6 +219,19 @@ SAPIENS2_DENSE_1B_ASSETS = {
 }
 
 
+def scaled_sapiens2_size(size: tuple[int, int], input_scale: float = 1.0) -> tuple[int, int]:
+    """Scale an official Sapiens2 input size while retaining patch alignment."""
+
+    scale = float(input_scale)
+    if not 0.25 <= scale <= 1.0:
+        raise ValueError("Sapiens2 teacher input scale must be between 0.25 and 1.0")
+    patch_alignment = 16
+    return tuple(
+        max(patch_alignment, int(round(dimension * scale / patch_alignment)) * patch_alignment)
+        for dimension in size
+    )
+
+
 class Sapiens2PretrainTeacher:
     """Frozen model wrapper with differentiable tensor preprocessing."""
 
@@ -260,17 +273,18 @@ class Sapiens2PretrainTeacher:
     def offload(self) -> None:
         self.model.to(device="cpu")
 
-    def preprocess(self, images: torch.Tensor) -> torch.Tensor:
+    def preprocess(self, images: torch.Tensor, *, input_scale: float = 1.0) -> torch.Tensor:
         if not torch.is_tensor(images) or images.ndim != 4 or images.shape[1] != 3:
             raise ValueError("Sapiens2 inputs must be BCHW tensors with three RGB channels.")
         if images.is_floating_point():
             prepared = images.to(device=self.device, dtype=self.dtype)
         else:
             prepared = images.to(device=self.device, dtype=self.dtype) * self.preprocess_spec.rescale_factor
-        if tuple(prepared.shape[-2:]) != self.preprocess_spec.size:
+        target_size = scaled_sapiens2_size(self.preprocess_spec.size, input_scale)
+        if tuple(prepared.shape[-2:]) != target_size:
             prepared = F.interpolate(
                 prepared,
-                size=self.preprocess_spec.size,
+                size=target_size,
                 mode=self.preprocess_spec.interpolation,
                 align_corners=False,
             )
@@ -278,8 +292,14 @@ class Sapiens2PretrainTeacher:
         std = torch.tensor(self.preprocess_spec.std, device=prepared.device, dtype=prepared.dtype).view(1, 3, 1, 1)
         return (prepared - mean) / std
 
-    def features(self, images: torch.Tensor, *, preprocessed: bool = False) -> torch.Tensor:
-        pixel_values = images if preprocessed else self.preprocess(images)
+    def features(
+        self,
+        images: torch.Tensor,
+        *,
+        preprocessed: bool = False,
+        input_scale: float = 1.0,
+    ) -> torch.Tensor:
+        pixel_values = images if preprocessed else self.preprocess(images, input_scale=input_scale)
         output = self.model(pixel_values=pixel_values)
         selected = getattr(output, "last_hidden_state", None)
         if selected is None:

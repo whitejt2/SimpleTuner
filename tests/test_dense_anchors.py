@@ -21,6 +21,7 @@ from simpletuner.helpers.training.dense_anchors import (
     DenseTargetSet,
     Sapiens2AnchorCoordinator,
     Sapiens2DensePreprocessSpec,
+    Sapiens2DenseTeacher,
     Sapiens2DenseTeacherManager,
     dense_sample_id,
 )
@@ -83,10 +84,19 @@ class DenseAnchorConfigTests(unittest.TestCase):
         self.assertEqual("1b", config.model_size)
         self.assertEqual(DENSE_TASK_ORDER, config.tasks)
         self.assertEqual(8, config.every_n_steps)
+        self.assertEqual(1.0, config.teacher_input_scale)
         self.assertEqual(
             {task: SAPIENS2_DENSE_1B_ASSETS[task.value] for task in DENSE_TASK_ORDER},
             config.asset_specs,
         )
+
+    def test_teacher_input_scale_parses_half_scale_and_rejects_out_of_bounds(self):
+        config = DenseAnchorConfig.from_config({"sapiens2_dense_teacher_input_scale": 0.5})
+
+        self.assertEqual(0.5, config.teacher_input_scale)
+        for value in (0.24, 1.01):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "teacher input scale"):
+                DenseAnchorConfig.from_config({"sapiens2_dense_teacher_input_scale": value})
 
     def test_enabled_config_parses_cli_tasks_weights_cache_and_lifecycle(self):
         config = DenseAnchorConfig.from_config(
@@ -241,6 +251,25 @@ class DenseTaskLossTests(unittest.TestCase):
         loss = adapter.loss(prediction, target, mask=mask)
 
         torch.testing.assert_close(loss, torch.sqrt(torch.tensor(0.04 + 1e-6)))
+
+
+class DenseTeacherPreprocessTests(unittest.TestCase):
+    def test_runtime_input_scale_halves_teacher_shape_without_changing_default(self):
+        model = torch.nn.Conv2d(3, 3, kernel_size=1).to(dtype=torch.bfloat16)
+        teacher = Sapiens2DenseTeacher(
+            model,
+            SAPIENS2_DENSE_1B_ASSETS["seg"],
+            Sapiens2DensePreprocessSpec(DenseTask.SEG),
+        )
+        images = torch.zeros(1, 3, 8, 6, dtype=torch.float32, requires_grad=True)
+
+        scaled = teacher.preprocess(images, input_scale=0.5)
+        default = teacher.preprocess(images)
+        scaled.float().sum().backward()
+
+        self.assertEqual((1, 3, 512, 384), tuple(scaled.shape))
+        self.assertEqual((1, 3, 1024, 768), tuple(default.shape))
+        self.assertIsNotNone(images.grad)
 
 
 class FakeDenseTeacher:
@@ -717,8 +746,10 @@ class DifferentiableDenseTeacher:
         self.model.weight.data[1, 1, 0, 0] = 0.5
         self.model.weight.data[2, 2, 0, 0] = 0.75
         self.model.requires_grad_(False)
+        self.input_scales = []
 
-    def prediction(self, images, *, output_size):
+    def prediction(self, images, *, output_size, input_scale=1.0):
+        self.input_scales.append(input_scale)
         base = self.model(images)
         base = torch.nn.functional.interpolate(base, size=output_size, mode="bilinear", align_corners=False)
         if self.task is DenseTask.POSE:
@@ -782,6 +813,30 @@ class FakeDenseFoundation:
 
 
 class DenseAnchorRuntimeTests(unittest.TestCase):
+    def test_runtime_teacher_receives_configured_input_scale(self):
+        task = DenseTask.NORMAL
+        manager = DifferentiableDenseManager()
+        regularizer = DenseAnchorRegularizer(
+            teacher_manager=manager,
+            tasks=(task,),
+            teacher_input_scale=0.5,
+            keep_loaded=True,
+        )
+        prediction = torch.randn(1, 3, 2, 2, requires_grad=True)
+        loss, _ = regularizer.compute_loss(
+            task=task,
+            foundation=FakeDenseFoundation(),
+            model_output={"model_prediction": prediction},
+            prepared_batch={
+                "noisy_latents": torch.zeros_like(prediction),
+                "sapiens2_dense_targets": {task.value: self._target(task)},
+            },
+            optimizer_step=8,
+        )
+        loss.backward()
+
+        self.assertEqual([0.5], manager.teacher.input_scales)
+
     def test_dense_step_persists_forward_and_backward_timing_log(self):
         task = DenseTask.NORMAL
         manager = DifferentiableDenseManager()
