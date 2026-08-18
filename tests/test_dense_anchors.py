@@ -966,6 +966,7 @@ class DenseAnchorRuntimeTests(unittest.TestCase):
                 )
                 teacher = manager.created[0]
                 before = teacher.model.weight.detach().clone()
+                self.assertIsNone(manager.teacher)
                 loss.backward()
 
                 self.assertTrue(torch.isfinite(loss))
