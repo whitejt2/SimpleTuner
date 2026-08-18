@@ -226,6 +226,16 @@ class WandbDiagnosticsSinkTests(unittest.TestCase):
         self.assertIn("requested", captured.output[0])
         self.assertFalse(unavailable.emit(snapshot()))
 
+    def test_unstarted_accelerate_wandb_tracker_is_unavailable(self):
+        from accelerate.tracking import WandBTracker
+
+        tracker = WandBTracker("test-project")
+        with self.assertLogs("simpletuner.helpers.training.wandb_diagnostics", level="WARNING"):
+            sink = WandbDiagnosticsSink(FakeAccelerator([tracker]), enabled=True)
+
+        self.assertEqual("unavailable", sink.status)
+        self.assertFalse(sink.emit(snapshot()))
+
     def test_run_identity_reports_resume_and_offline_mode(self):
         run = SimpleNamespace(
             id="stable-run-id",

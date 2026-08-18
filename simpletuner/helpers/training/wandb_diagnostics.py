@@ -59,6 +59,16 @@ def _wandb_run(tracker: Any) -> Any:
     return None
 
 
+def _unstarted_accelerate_wandb_tracker(tracker: Any) -> bool:
+    tracker_type = type(tracker)
+    return (
+        tracker is not None
+        and tracker_type.__name__ == "WandBTracker"
+        and tracker_type.__module__.startswith("accelerate.")
+        and _wandb_run(tracker) is None
+    )
+
+
 def _run_identity(tracker: Any) -> WandbRunIdentity:
     run = _wandb_run(tracker)
     settings = getattr(run, "settings", None)
@@ -120,7 +130,7 @@ class WandbDiagnosticsSink:
             self.status = "disabled"
         elif not self.is_owner:
             self.status = "non_owner"
-        elif self.tracker is None:
+        elif self.tracker is None or _unstarted_accelerate_wandb_tracker(self.tracker):
             self.status = "unavailable"
             logger.warning("W&B diagnostics were requested, but no initialized W&B tracker is available")
         else:
