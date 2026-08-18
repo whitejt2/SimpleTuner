@@ -346,6 +346,28 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
             documentation="OPTIONS.md#--sapiens2_identity_keep_loaded",
         )
     )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_identity_teacher_input_scale",
+            arg_name="--sapiens2_identity_teacher_input_scale",
+            ui_label="Identity Teacher Input Scale",
+            field_type=FieldType.NUMBER,
+            tab="training",
+            section="loss_functions",
+            default_value=1.0,
+            step=0.05,
+            validation_rules=[
+                ValidationRule(ValidationRuleType.MIN, value=0.25, message="Scale must be at least 0.25"),
+                ValidationRule(ValidationRuleType.MAX, value=1.0, message="Scale must be at most 1.0"),
+            ],
+            dependencies=identity_dependency,
+            help_text="Scale only the differentiable identity-teacher input while keeping reference targets full-size.",
+            tooltip="0.5 substantially reduces teacher activation memory without changing identity cadence or weight.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.17,
+            documentation="OPTIONS.md#--sapiens2_identity_teacher_input_scale",
+        )
+    )
 
     dense_dependency = [FieldDependency(field="sapiens2_dense_anchor_enabled", operator="equals", value=True)]
     dense_tasks = ("pose", "seg", "normal", "pointmap", "matting")
@@ -561,6 +583,28 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
             tooltip="A bounded budget reduces PCIe transfers without changing tensor values or dense gradients.",
             importance=ImportanceLevel.EXPERIMENTAL,
             order=7.363,
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_teacher_input_scale",
+            arg_name="--sapiens2_dense_teacher_input_scale",
+            ui_label="Dense Teacher Input Scale",
+            field_type=FieldType.NUMBER,
+            tab="training",
+            section="loss_functions",
+            default_value=1.0,
+            step=0.05,
+            validation_rules=[
+                ValidationRule(ValidationRuleType.MIN, value=0.25, message="Scale must be at least 0.25"),
+                ValidationRule(ValidationRuleType.MAX, value=1.0, message="Scale must be at most 1.0"),
+            ],
+            dependencies=dense_dependency,
+            help_text="Scale only differentiable dense-teacher inputs; cached targets and Krea training remain full-size.",
+            tooltip="Predictions are resized to full target resolution, preserving task losses with much lower activation cost.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.365,
+            documentation="OPTIONS.md#--sapiens2_dense_teacher_input_scale",
         )
     )
     registry._add_field(

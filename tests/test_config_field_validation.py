@@ -253,6 +253,7 @@ class TestSapiens2IdentityFields(unittest.TestCase):
             "sapiens2_identity_decode_mode": "tae",
             "sapiens2_identity_keep_loaded": False,
             "sapiens2_identity_max_reference_images": 64,
+            "sapiens2_identity_teacher_input_scale": 1.0,
         }
         for name, default in expected.items():
             with self.subTest(name=name):
@@ -277,6 +278,8 @@ class TestSapiens2IdentityFields(unittest.TestCase):
             ("sapiens2_identity_ramp_start_step", -1),
             ("sapiens2_identity_ramp_steps", -1),
             ("sapiens2_identity_max_reference_images", 0),
+            ("sapiens2_identity_teacher_input_scale", 0.24),
+            ("sapiens2_identity_teacher_input_scale", 1.01),
         ):
             with self.subTest(name=name):
                 self.assertTrue(self.registry.validate_field_value(name, invalid))
@@ -390,12 +393,18 @@ class TestSapiens2DenseFields(unittest.TestCase):
             "sapiens2_dense_predict_x0": True,
             "sapiens2_dense_decode_mode": "tae",
             "sapiens2_dense_keep_loaded": False,
+            "sapiens2_dense_teacher_input_scale": 1.0,
         }
         for name, default in expected.items():
             with self.subTest(name=name):
                 field = self.registry.get_field(name)
                 self.assertIsNotNone(field)
                 self.assertEqual(default, field.default_value)
+
+    def test_dense_teacher_input_scale_is_bounded(self):
+        self.assertEqual([], self.registry.validate_field_value("sapiens2_dense_teacher_input_scale", 0.5))
+        self.assertTrue(self.registry.validate_field_value("sapiens2_dense_teacher_input_scale", 0.24))
+        self.assertTrue(self.registry.validate_field_value("sapiens2_dense_teacher_input_scale", 1.01))
 
     def test_dense_task_field_uses_checkbox_group_component(self):
         field = self.registry.get_field("sapiens2_dense_anchor_tasks")

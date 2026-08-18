@@ -1446,6 +1446,11 @@ the auxiliary backward pass completes.
 
 Maximum sorted references per shared directory or backend. Default: `64`; must be positive.
 
+### `--sapiens2_identity_teacher_input_scale`
+
+Scale the differentiable runtime identity-teacher input while leaving cached reference targets at the official
+resolution. Default: `1.0`; valid range: `0.25` to `1.0`.
+
 ## Sapiens2 1B dense anchors
 
 See [Sapiens2 1B Anchors](experimental/SAPIENS2_ANCHORS.md) for scheduling, cache, memory, metrics, and recovery details.
@@ -1517,6 +1522,12 @@ Supervise differentiably decoded predicted x0. Maintained value: `true`.
 ### `--sapiens2_dense_keep_loaded`
 
 Keep the current dense teacher resident after its event. Default: `false`.
+
+### `--sapiens2_dense_teacher_input_scale`
+
+Scale the differentiable runtime dense-teacher input while keeping cached targets and the main training branch at
+full resolution. Predictions are resized back to the cached target size before loss evaluation. Default: `1.0`;
+valid range: `0.25` to `1.0`.
 
 ### `--sapiens2_dense_pose_repo`
 
