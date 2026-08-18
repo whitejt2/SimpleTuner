@@ -906,6 +906,7 @@ class DenseAnchorRuntimeTests(unittest.TestCase):
                 optimizer_step=8,
             )
             loss.backward()
+            regularizer.finalize_after_backward()
 
         messages = [call.args[0] for call in logger.info.call_args_list]
         self.assertTrue(any(message.startswith("Sapiens2 dense forward timing:") for message in messages))
@@ -970,6 +971,8 @@ class DenseAnchorRuntimeTests(unittest.TestCase):
                 self.assertGreater(float(prediction.grad.abs().sum()), 0.0)
                 self.assertTrue(all(parameter.grad is None for parameter in teacher.model.parameters()))
                 torch.testing.assert_close(before, teacher.model.weight)
+                self.assertIsNotNone(manager.teacher)
+                regularizer.finalize_after_backward()
                 self.assertIsNone(manager.teacher)
                 self.assertEqual(1.0, metrics[f"sapiens2_dense/task_{task.value}"])
                 self.assertIn(f"sapiens2_dense/{task.value}_loss", metrics)

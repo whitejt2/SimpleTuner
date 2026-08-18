@@ -6104,6 +6104,15 @@ class ModelFoundation(ABC):
                 state["identity"] = identity.state_dict()
         return state
 
+    def finalize_auxiliary_backward(self) -> None:
+        coordinator = getattr(self, "sapiens2_anchor_coordinator", None)
+        if coordinator is not None:
+            coordinator.finalize_after_backward()
+            return
+        identity = getattr(self, "identity_anchor_regularizer", None)
+        if identity is not None:
+            identity.finalize_after_backward()
+
     def load_auxiliary_state_dict(self, state: Mapping) -> None:
         if not isinstance(state, Mapping):
             raise TypeError("auxiliary checkpoint state must be a mapping")

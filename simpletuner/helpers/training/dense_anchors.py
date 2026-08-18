@@ -1296,8 +1296,10 @@ class DenseAnchorRegularizer:
             raise ValueError("every enabled dense task requires a matching exact Sapiens2 1B asset")
         self.clock = clock
         self.enabled = bool(self.weight > 0 and any(self.task_weights.values()))
+        self._pending_unload: tuple[dict[str, Any], DenseTask, float] | None = None
 
     def close(self) -> None:
+        self._pending_unload = None
         self.teacher_manager.unload()
 
     @staticmethod
@@ -1328,21 +1330,31 @@ class DenseAnchorRegularizer:
         metrics["sapiens2_dense/unload_pending"] = 1.0
         backward_started = self.clock()
 
-        def unload(gradient):
+        def record_teacher_backward(gradient):
             metrics["sapiens2_dense/backward_seconds"] = max(0.0, self.clock() - backward_started)
-            started = self.clock()
-            self.teacher_manager.unload()
-            metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
-            metrics["sapiens2_dense/unload_pending"] = 0.0
-            logger.info(
-                "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs",
-                task.value,
-                metrics["sapiens2_dense/backward_seconds"],
-                metrics["sapiens2_dense/unload_seconds"],
-            )
             return gradient
 
-        images.register_hook(unload)
+        images.register_hook(record_teacher_backward)
+        self._pending_unload = (metrics, task, backward_started)
+
+    def finalize_after_backward(self) -> None:
+        """Unload a teacher after the complete training backward, never from an autograd hook."""
+        pending = self._pending_unload
+        if pending is None:
+            return
+        self._pending_unload = None
+        metrics, task, backward_started = pending
+        metrics.setdefault("sapiens2_dense/backward_seconds", max(0.0, self.clock() - backward_started))
+        started = self.clock()
+        self.teacher_manager.unload()
+        metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
+        metrics["sapiens2_dense/unload_pending"] = 0.0
+        logger.info(
+            "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs",
+            task.value,
+            metrics["sapiens2_dense/backward_seconds"],
+            metrics["sapiens2_dense/unload_seconds"],
+        )
 
     def compute_loss(
         self,
@@ -1522,6 +1534,12 @@ class Sapiens2AnchorCoordinator:
         current = self.schedule.state_dict()
         current["last_optimizer_step"] = last_step
         self.schedule.load_state_dict(current)
+
+    def finalize_after_backward(self) -> None:
+        if self.identity_regularizer is not None:
+            self.identity_regularizer.finalize_after_backward()
+        if self.dense_regularizer is not None:
+            self.dense_regularizer.finalize_after_backward()
 
     def compute_loss(
         self,

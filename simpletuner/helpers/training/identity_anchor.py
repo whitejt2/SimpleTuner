@@ -604,6 +604,7 @@ class IdentityAnchorRegularizer:
         self.decode_mode = decode_mode
         self.similarity_mode = similarity_mode
         self.keep_loaded = bool(keep_loaded)
+        self._offload_pending = False
         self.teacher_input_scale = float(teacher_input_scale)
         self.clock = clock
         self.teacher.model.eval().requires_grad_(False)
@@ -691,15 +692,17 @@ class IdentityAnchorRegularizer:
     def _offload_after_backward(self, images: torch.Tensor) -> None:
         if self.keep_loaded:
             return
-
-        def offload(gradient):
+        if not images.requires_grad:
             self.teacher.offload()
-            return gradient
+            raise RuntimeError("decoded x0 does not require gradients for Sapiens2 identity anchoring")
+        self._offload_pending = True
 
-        if images.requires_grad:
-            images.register_hook(offload)
-        else:
-            self.teacher.offload()
+    def finalize_after_backward(self) -> None:
+        """Offload only after the complete training backward has left the autograd engine."""
+        if not self._offload_pending:
+            return
+        self._offload_pending = False
+        self.teacher.offload()
 
     def compute_loss(
         self,
