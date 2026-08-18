@@ -272,13 +272,17 @@ class TestSapiens2IdentityFields(unittest.TestCase):
         )
         self.assertEqual([], self.registry.validate_field_value("sapiens2_identity_revision", valid_revision))
         self.assertTrue(self.registry.validate_field_value("sapiens2_identity_revision", "main"))
+        self.assertEqual(
+            [],
+            self.registry.validate_field_value("sapiens2_identity_teacher_input_scale", 0.1875),
+        )
         for name, invalid in (
             ("sapiens2_identity_weight", -0.1),
             ("sapiens2_identity_every_n_steps", 0),
             ("sapiens2_identity_ramp_start_step", -1),
             ("sapiens2_identity_ramp_steps", -1),
             ("sapiens2_identity_max_reference_images", 0),
-            ("sapiens2_identity_teacher_input_scale", 0.24),
+            ("sapiens2_identity_teacher_input_scale", 0.124),
             ("sapiens2_identity_teacher_input_scale", 1.01),
         ):
             with self.subTest(name=name):

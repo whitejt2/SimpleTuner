@@ -152,8 +152,8 @@ class IdentityAnchorConfig:
             raise ValueError("Sapiens2 identity decode mode must be 'tae' or 'vae'")
         if precision not in {"auto", "bf16", "nf4-bnb", "fp8-torchao"}:
             raise ValueError("Sapiens2 precision must be 'auto', 'bf16', 'nf4-bnb', or 'fp8-torchao'")
-        if not 0.25 <= teacher_input_scale <= 1.0:
-            raise ValueError("Sapiens2 identity teacher input scale must be between 0.25 and 1.0")
+        if not 0.125 <= teacher_input_scale <= 1.0:
+            raise ValueError("Sapiens2 identity teacher input scale must be between 0.125 and 1.0")
         if keep_loaded and reload_each_event:
             raise ValueError("Sapiens2 identity keep-loaded and reload-each-event modes are mutually exclusive")
         if cache_map and not reference_map:
@@ -610,8 +610,8 @@ class IdentityAnchorRegularizer:
             raise ValueError("identity anchor reload-each-event mode requires teacher load and unload callbacks")
         if teacher is None and not reload_each_event:
             raise ValueError("identity anchor requires a teacher unless reload-each-event mode is enabled")
-        if not 0.25 <= float(teacher_input_scale) <= 1.0:
-            raise ValueError("identity anchor teacher input scale must be between 0.25 and 1.0")
+        if not 0.125 <= float(teacher_input_scale) <= 1.0:
+            raise ValueError("identity anchor teacher input scale must be between 0.125 and 1.0")
         self.teacher = teacher
         self.enabled = bool(enabled and weight > 0)
         self.weight = float(weight)

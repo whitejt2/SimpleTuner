@@ -223,8 +223,8 @@ def scaled_sapiens2_size(size: tuple[int, int], input_scale: float = 1.0) -> tup
     """Scale an official Sapiens2 input size while retaining patch alignment."""
 
     scale = float(input_scale)
-    if not 0.25 <= scale <= 1.0:
-        raise ValueError("Sapiens2 teacher input scale must be between 0.25 and 1.0")
+    if not 0.125 <= scale <= 1.0:
+        raise ValueError("Sapiens2 teacher input scale must be between 0.125 and 1.0")
     patch_alignment = 16
     return tuple(
         max(patch_alignment, int(round(dimension * scale / patch_alignment)) * patch_alignment)

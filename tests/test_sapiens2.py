@@ -16,6 +16,7 @@ from simpletuner.helpers.training.sapiens2 import (
     Sapiens2PreprocessSpec,
     Sapiens2TeacherManager,
     place_sapiens2_model,
+    scaled_sapiens2_size,
     sapiens2_model_load_kwargs,
 )
 
@@ -199,6 +200,9 @@ class Sapiens2TeacherManagerTests(unittest.TestCase):
         self.assertEqual((1, 3, 512, 384), tuple(scaled.shape))
         self.assertEqual((1, 3, 1024, 768), tuple(default.shape))
         self.assertIsNotNone(images.grad)
+
+    def test_runtime_input_scale_supports_identity_only_three_sixteenths_resolution(self):
+        self.assertEqual((192, 144), scaled_sapiens2_size((1024, 768), 0.1875))
 
     def test_same_asset_reuses_one_teacher_and_different_revision_fails_loudly(self):
         harness = LoaderHarness()
