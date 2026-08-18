@@ -736,19 +736,6 @@ class IdentityAnchorRegularizer:
         similarities = self._selected_similarities(predicted, targets)
         return (1 - similarities).mean(), 1
 
-    def _offload_after_backward(self, images: torch.Tensor) -> None:
-        if self.keep_loaded:
-            return
-
-        def offload(gradient):
-            self.release_teacher()
-            return gradient
-
-        if images.requires_grad:
-            images.register_hook(offload)
-        else:
-            self.release_teacher()
-
     def release_teacher(self) -> None:
         if self.teacher is None:
             return
@@ -832,8 +819,6 @@ class IdentityAnchorRegularizer:
             if not self.keep_loaded:
                 self.release_teacher()
             raise FloatingPointError("Sapiens2 identity loss is non-finite")
-        self._offload_after_backward(images)
-
         allocated_mb = reserved_mb = 0.0
         if images.device.type == "cuda" and torch.cuda.is_available():
             allocated_mb = float(torch.cuda.max_memory_allocated(images.device) / (1024 * 1024))
@@ -857,4 +842,6 @@ class IdentityAnchorRegularizer:
         if prediction is None:
             raise ValueError("identity anchoring requires model_prediction for staged backward")
         identity_loss = stage_loss_gradient_at_tensor(identity_loss, prediction)
+        if not self.keep_loaded:
+            self.release_teacher()
         return identity_loss, metrics

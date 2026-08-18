@@ -814,22 +814,42 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
             every_n_steps=10,
             decode_mode="vae",
         )
-        loss, _ = regularizer.compute_loss(
-            foundation=self.foundation,
-            model_output=self._model_output(),
-            prepared_batch=self.prepared_batch,
-            global_step=9,
-            optimizer_step_boundary=True,
+        from simpletuner.helpers.training import identity_anchor as identity_anchor_module
+
+        original_stage = identity_anchor_module.stage_loss_gradient_at_tensor
+
+        def record_staging(loss, boundary):
+            calls.append(("stage_start", None))
+            staged = original_stage(loss, boundary)
+            calls.append(("stage_end", None))
+            return staged
+
+        with patch.object(identity_anchor_module, "stage_loss_gradient_at_tensor", side_effect=record_staging):
+            loss, _ = regularizer.compute_loss(
+                foundation=self.foundation,
+                model_output=self._model_output(),
+                prepared_batch=self.prepared_batch,
+                global_step=9,
+                optimizer_step_boundary=True,
+            )
+        self.assertEqual(
+            [("load", "cpu"), ("stage_start", None), ("stage_end", None), ("unload", None)],
+            calls,
         )
-        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
 
         loss.backward()
 
-        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
+        self.assertEqual(
+            [("load", "cpu"), ("stage_start", None), ("stage_end", None), ("unload", None)],
+            calls,
+        )
         self.assertIsNone(regularizer.teacher)
 
         regularizer.release_teacher()
-        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
+        self.assertEqual(
+            [("load", "cpu"), ("stage_start", None), ("stage_end", None), ("unload", None)],
+            calls,
+        )
 
     def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
         regularizer = self._regularizer()

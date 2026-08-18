@@ -1321,32 +1321,27 @@ class DenseAnchorRegularizer:
             local_files_only=self.local_files_only,
         )
 
-    def _unload_after_backward(self, images: torch.Tensor, metrics: dict[str, Any], task: DenseTask) -> None:
+    def _unload_after_staging(
+        self,
+        metrics: dict[str, Any],
+        task: DenseTask,
+        *,
+        backward_started: float,
+    ) -> None:
         if self.keep_loaded:
             metrics["sapiens2_dense/unload_pending"] = 0.0
             return
-        if not images.requires_grad:
-            self.teacher_manager.unload()
-            raise RuntimeError("decoded x0 does not require gradients for Sapiens2 dense anchoring")
-
-        metrics["sapiens2_dense/unload_pending"] = 1.0
-        backward_started = self.clock()
-
-        def unload(gradient):
-            metrics["sapiens2_dense/backward_seconds"] = max(0.0, self.clock() - backward_started)
-            started = self.clock()
-            self.teacher_manager.unload()
-            metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
-            metrics["sapiens2_dense/unload_pending"] = 0.0
-            logger.info(
-                "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs",
-                task.value,
-                metrics["sapiens2_dense/backward_seconds"],
-                metrics["sapiens2_dense/unload_seconds"],
-            )
-            return gradient
-
-        images.register_hook(unload)
+        metrics["sapiens2_dense/backward_seconds"] = max(0.0, self.clock() - backward_started)
+        started = self.clock()
+        self.teacher_manager.unload()
+        metrics["sapiens2_dense/unload_seconds"] = max(0.0, self.clock() - started)
+        metrics["sapiens2_dense/unload_pending"] = 0.0
+        logger.info(
+            "Sapiens2 dense backward timing: task=%s backward=%.3fs unload=%.3fs staged=true",
+            task.value,
+            metrics["sapiens2_dense/backward_seconds"],
+            metrics["sapiens2_dense/unload_seconds"],
+        )
 
     def compute_loss(
         self,
@@ -1451,11 +1446,13 @@ class DenseAnchorRegularizer:
             metrics.get("sapiens2_dense/saved_tensor_gpu_mb", 0.0),
             metrics.get("sapiens2_dense/saved_tensor_cpu_mb", 0.0),
         )
-        self._unload_after_backward(images, metrics, task)
         model_prediction = model_output.get("model_prediction")
         if model_prediction is None:
             raise ValueError("dense anchoring requires model_prediction for staged backward")
+        backward_started = self.clock()
+        metrics["sapiens2_dense/unload_pending"] = float(not self.keep_loaded)
         loss = stage_loss_gradient_at_tensor(loss, model_prediction)
+        self._unload_after_staging(metrics, task, backward_started=backward_started)
         return loss, metrics
 
 
