@@ -16,7 +16,7 @@ At runtime, a value of `0.5` makes the teacher process 512-by-384 tensors. Ident
 - Only differentiable training-time teacher calls receive the configured scale.
 - Invalid identity scales below `0.125`, dense scales below `0.25`, or either scale above `1.0` fail configuration validation.
 - Separate controls allow identity and dense anchors to be tuned independently.
-- The KREA2 cold benchmark uses `0.1875` for identity and `0.25` for dense anchors.
+- The KREA2 cold benchmark uses `0.125` for identity and `0.25` for dense anchors. The identity cache remains full-resolution; only the differentiable training-time teacher input is reduced to avoid unified-memory paging on a 16 GB GPU.
 
 ## UI and Documentation
 
