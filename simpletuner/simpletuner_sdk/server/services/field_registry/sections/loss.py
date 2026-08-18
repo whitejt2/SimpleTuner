@@ -348,6 +348,23 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
     )
     registry._add_field(
         ConfigField(
+            name="sapiens2_identity_reload_each_event",
+            arg_name="--sapiens2_identity_reload_each_event",
+            ui_label="Reload Sapiens2 Identity Teacher Per Event",
+            field_type=FieldType.CHECKBOX,
+            tab="training",
+            section="loss_functions",
+            default_value=False,
+            dependencies=identity_dependency,
+            help_text="Load the frozen 1B teacher directly onto the accelerator for each scheduled identity event, then release it after backward.",
+            tooltip="Best for constrained VRAM when CPU-to-GPU moves of a cached quantized teacher are slow. Mutually exclusive with keeping the teacher loaded.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.165,
+            documentation="OPTIONS.md#--sapiens2_identity_reload_each_event",
+        )
+    )
+    registry._add_field(
+        ConfigField(
             name="sapiens2_identity_teacher_input_scale",
             arg_name="--sapiens2_identity_teacher_input_scale",
             ui_label="Identity Teacher Input Scale",

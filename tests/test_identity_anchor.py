@@ -278,8 +278,21 @@ class IdentityAnchorConfigTests(unittest.TestCase):
         self.assertEqual("nearest", config.similarity_mode)
         self.assertEqual("tae", config.decode_mode)
         self.assertFalse(config.keep_loaded)
+        self.assertFalse(config.reload_each_event)
         self.assertEqual(64, config.max_reference_images)
         self.assertEqual(1.0, config.teacher_input_scale)
+
+    def test_reload_each_event_is_mutually_exclusive_with_keep_loaded(self):
+        config = IdentityAnchorConfig.from_config({"sapiens2_identity_reload_each_event": True})
+        self.assertTrue(config.reload_each_event)
+
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            IdentityAnchorConfig.from_config(
+                {
+                    "sapiens2_identity_keep_loaded": True,
+                    "sapiens2_identity_reload_each_event": True,
+                }
+            )
 
     def test_teacher_input_scale_parses_half_scale_and_rejects_out_of_bounds(self):
         config = IdentityAnchorConfig.from_config({"sapiens2_identity_teacher_input_scale": 0.5})
@@ -391,6 +404,38 @@ class IdentityReferencePreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "reference"):
             preflight.prepare()
         self.assertEqual([], load_calls)
+
+    def test_reload_each_event_releases_preflight_teacher_instead_of_offloading_it(self):
+        teacher = FakeTeacher()
+        manager = SimpleNamespace(load=lambda **_kwargs: teacher, offload_calls=0, unload_calls=0)
+        manager.offload = lambda: setattr(manager, "offload_calls", manager.offload_calls + 1)
+        manager.unload = lambda: setattr(manager, "unload_calls", manager.unload_calls + 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            references = root / "references"
+            references.mkdir()
+            (references / "a.png").write_bytes(b"a")
+            config = IdentityAnchorConfig.from_config(
+                {
+                    "sapiens2_identity_anchor_enabled": True,
+                    "sapiens2_identity_reference_dir": str(references),
+                    "sapiens2_identity_cache_dir": str(root / "cache"),
+                    "sapiens2_identity_reload_each_event": True,
+                }
+            )
+            IdentityReferencePreflight(
+                config=config,
+                teacher_manager=manager,
+                accelerator=SimpleNamespace(
+                    device=torch.device("cpu"),
+                    is_main_process=True,
+                    wait_for_everyone=lambda: None,
+                ),
+                image_loader=lambda _path: torch.ones(1, 3, 4, 4),
+            ).prepare()
+
+        self.assertEqual(0, manager.offload_calls)
+        self.assertEqual(1, manager.unload_calls)
 
 
 class FakeVAE(torch.nn.Module):
@@ -732,6 +777,37 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         loss.backward()
 
         self.assertEqual(["offload"], calls)
+
+    def test_reload_each_event_loads_on_demand_and_unloads_after_backward(self):
+        calls = []
+
+        def load_teacher(device):
+            calls.append(("load", torch.device(device).type))
+            return self.teacher
+
+        regularizer = IdentityAnchorRegularizer(
+            teacher=None,
+            teacher_loader=load_teacher,
+            teacher_unloader=lambda: calls.append(("unload", None)),
+            reload_each_event=True,
+            enabled=True,
+            weight=0.25,
+            every_n_steps=10,
+            decode_mode="vae",
+        )
+        loss, _ = regularizer.compute_loss(
+            foundation=self.foundation,
+            model_output=self._model_output(),
+            prepared_batch=self.prepared_batch,
+            global_step=9,
+            optimizer_step_boundary=True,
+        )
+        self.assertEqual([("load", "cpu")], calls)
+
+        loss.backward()
+
+        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
+        self.assertIsNone(regularizer.teacher)
 
     def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
         regularizer = self._regularizer()
