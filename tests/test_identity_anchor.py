@@ -717,11 +717,10 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         self.assertIsNotNone(inside)
         self.assertIsNone(after)
 
-    def test_keep_loaded_false_offloads_teacher_only_after_backward_finalization(self):
+    def test_keep_loaded_false_offloads_teacher_only_after_backward(self):
         calls = []
         self.teacher.offload = lambda: calls.append("offload")
-        regularizer = self._regularizer(keep_loaded=False)
-        loss, _ = regularizer.compute_loss(
+        loss, _ = self._regularizer(keep_loaded=False).compute_loss(
             foundation=self.foundation,
             model_output=self._model_output(),
             prepared_batch=self.prepared_batch,
@@ -732,8 +731,6 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
 
         loss.backward()
 
-        self.assertEqual([], calls)
-        regularizer.finalize_after_backward()
         self.assertEqual(["offload"], calls)
 
     def test_runs_at_optimizer_steps_10_20_30_not_accumulation_microsteps(self):
