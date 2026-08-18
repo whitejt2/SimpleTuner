@@ -51,6 +51,7 @@ from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_DENSE_1B_ASSETS,
     Sapiens2DenseAssetSpec,
     place_sapiens2_model,
+    scaled_sapiens2_size,
     sapiens2_model_load_kwargs,
 )
 
@@ -485,7 +486,7 @@ class Sapiens2DenseTeacher:
     def offload(self) -> None:
         self.model.to(device="cpu")
 
-    def preprocess(self, images: torch.Tensor) -> torch.Tensor:
+    def preprocess(self, images: torch.Tensor, *, input_scale: float = 1.0) -> torch.Tensor:
         if not torch.is_tensor(images) or images.ndim != 4 or images.shape[1] != 3:
             raise ValueError("Sapiens2 dense inputs must be BCHW tensors with three RGB channels.")
         if images.is_floating_point():
@@ -494,12 +495,13 @@ class Sapiens2DenseTeacher:
             prepared = images.to(device=self.device, dtype=self.dtype) / 255.0
         if not torch.isfinite(prepared).all():
             raise ValueError("Sapiens2 dense input contains non-finite pixels.")
+        target_size = scaled_sapiens2_size(self.preprocess_spec.size, input_scale)
         if self.preprocess_spec.do_pad:
-            prepared = _resize_and_pad(prepared, self.preprocess_spec.size)
-        elif tuple(prepared.shape[-2:]) != self.preprocess_spec.size:
+            prepared = _resize_and_pad(prepared, target_size)
+        elif tuple(prepared.shape[-2:]) != target_size:
             prepared = F.interpolate(
                 prepared,
-                size=self.preprocess_spec.size,
+                size=target_size,
                 mode=self.preprocess_spec.interpolation,
                 align_corners=False,
             )
@@ -513,8 +515,14 @@ class Sapiens2DenseTeacher:
             target = self.adapter.target_from_output(output, output_size=output_size)
         return target.detach().to(device="cpu").requires_grad_(False)
 
-    def prediction(self, images: torch.Tensor, *, output_size: tuple[int, int]) -> torch.Tensor:
-        output = self.model(pixel_values=self.preprocess(images))
+    def prediction(
+        self,
+        images: torch.Tensor,
+        *,
+        output_size: tuple[int, int],
+        input_scale: float = 1.0,
+    ) -> torch.Tensor:
+        output = self.model(pixel_values=self.preprocess(images, input_scale=input_scale))
         return self.adapter.resize_prediction(self.adapter.extract(output), output_size)
 
 

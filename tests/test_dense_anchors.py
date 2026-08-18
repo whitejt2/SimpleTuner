@@ -21,6 +21,7 @@ from simpletuner.helpers.training.dense_anchors import (
     DenseTargetSet,
     Sapiens2AnchorCoordinator,
     Sapiens2DensePreprocessSpec,
+    Sapiens2DenseTeacher,
     Sapiens2DenseTeacherManager,
     dense_sample_id,
 )
@@ -241,6 +242,25 @@ class DenseTaskLossTests(unittest.TestCase):
         loss = adapter.loss(prediction, target, mask=mask)
 
         torch.testing.assert_close(loss, torch.sqrt(torch.tensor(0.04 + 1e-6)))
+
+
+class DenseTeacherPreprocessTests(unittest.TestCase):
+    def test_runtime_input_scale_halves_teacher_shape_without_changing_default(self):
+        model = torch.nn.Conv2d(3, 3, kernel_size=1).to(dtype=torch.bfloat16)
+        teacher = Sapiens2DenseTeacher(
+            model,
+            SAPIENS2_DENSE_1B_ASSETS["seg"],
+            Sapiens2DensePreprocessSpec(DenseTask.SEG),
+        )
+        images = torch.zeros(1, 3, 8, 6, dtype=torch.float32, requires_grad=True)
+
+        scaled = teacher.preprocess(images, input_scale=0.5)
+        default = teacher.preprocess(images)
+        scaled.float().sum().backward()
+
+        self.assertEqual((1, 3, 512, 384), tuple(scaled.shape))
+        self.assertEqual((1, 3, 1024, 768), tuple(default.shape))
+        self.assertIsNotNone(images.grad)
 
 
 class FakeDenseTeacher:
