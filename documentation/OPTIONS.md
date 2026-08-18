@@ -1449,7 +1449,7 @@ Maximum sorted references per shared directory or backend. Default: `64`; must b
 ### `--sapiens2_identity_teacher_input_scale`
 
 Scale the differentiable runtime identity-teacher input while leaving cached reference targets at the official
-resolution. Default: `1.0`; valid range: `0.25` to `1.0`.
+resolution. Default: `1.0`; valid range: `0.125` to `1.0`.
 
 ## Sapiens2 1B dense anchors
 

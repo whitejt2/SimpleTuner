@@ -98,6 +98,10 @@ class DenseAnchorConfigTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "teacher input scale"):
                 DenseAnchorConfig.from_config({"sapiens2_dense_teacher_input_scale": value})
 
+    def test_teacher_input_scale_retains_dense_quarter_resolution_floor(self):
+        with self.assertRaisesRegex(ValueError, "teacher input scale"):
+            DenseAnchorConfig.from_config({"sapiens2_dense_teacher_input_scale": 0.1875})
+
     def test_enabled_config_parses_cli_tasks_weights_cache_and_lifecycle(self):
         config = DenseAnchorConfig.from_config(
             {
