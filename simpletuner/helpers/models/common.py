@@ -6476,7 +6476,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         self.sapiens2_anchor_coordinator = None
 
     def _init_identity_anchor_regularizer(self) -> None:
-        from simpletuner.helpers.training.sapiens2 import Sapiens2TeacherManager
+        from simpletuner.helpers.training.sapiens2 import Sapiens2AssetSpec, Sapiens2TeacherManager
 
         self._close_identity_anchor_regularizer()
         identity_config = IdentityAnchorConfig.from_config(self.config)
@@ -6501,13 +6501,28 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             self._close_identity_anchor_regularizer()
             raise
         teacher = manager.teacher
-        if teacher is None:
+        if teacher is None and not identity_config.reload_each_event:
             self._close_identity_anchor_regularizer()
             raise RuntimeError("Sapiens2 identity preflight completed without a resident teacher")
+        teacher_loader = None
+        teacher_unloader = None
+        if identity_config.reload_each_event:
+            teacher_spec = Sapiens2AssetSpec(identity_config.repo_id, identity_config.revision)
+
+            def teacher_loader(device):
+                return manager.load(
+                    spec=teacher_spec,
+                    device=device,
+                    local_files_only=identity_config.local_files_only,
+                )
+
+            teacher_unloader = manager.unload
         self._identity_reference_targets = dict(prepared.targets_by_backend)
         self._identity_reference_cache_hit_rate = prepared.cache_hit_rate
         self.identity_anchor_regularizer = IdentityAnchorRegularizer(
             teacher=teacher,
+            teacher_loader=teacher_loader,
+            teacher_unloader=teacher_unloader,
             enabled=identity_config.enabled,
             weight=identity_config.weight,
             every_n_steps=identity_config.every_n_steps,
@@ -6518,6 +6533,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             decode_mode=identity_config.decode_mode,
             similarity_mode=identity_config.similarity_mode,
             keep_loaded=identity_config.keep_loaded,
+            reload_each_event=identity_config.reload_each_event,
             teacher_input_scale=identity_config.teacher_input_scale,
         )
 

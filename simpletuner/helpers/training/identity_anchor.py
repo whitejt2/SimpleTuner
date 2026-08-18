@@ -97,6 +97,7 @@ class IdentityAnchorConfig:
     similarity_mode: str = "nearest"
     decode_mode: str = "tae"
     keep_loaded: bool = False
+    reload_each_event: bool = False
     max_reference_images: int = 64
     local_files_only: bool = False
     precision: str = "auto"
@@ -132,6 +133,8 @@ class IdentityAnchorConfig:
         ).strip().lower()
         decode_mode = str(_config_value(config, "sapiens2_identity_decode_mode", "tae")).strip().lower()
         precision = str(_config_value(config, "sapiens2_precision", "auto")).strip().lower()
+        keep_loaded = _config_bool(config, "sapiens2_identity_keep_loaded", False)
+        reload_each_event = _config_bool(config, "sapiens2_identity_reload_each_event", False)
         teacher_input_scale = float(_config_value(config, "sapiens2_identity_teacher_input_scale", 1.0))
         if weight < 0:
             raise ValueError("Sapiens2 identity weight must be non-negative")
@@ -151,6 +154,8 @@ class IdentityAnchorConfig:
             raise ValueError("Sapiens2 precision must be 'auto', 'bf16', 'nf4-bnb', or 'fp8-torchao'")
         if not 0.25 <= teacher_input_scale <= 1.0:
             raise ValueError("Sapiens2 identity teacher input scale must be between 0.25 and 1.0")
+        if keep_loaded and reload_each_event:
+            raise ValueError("Sapiens2 identity keep-loaded and reload-each-event modes are mutually exclusive")
         if cache_map and not reference_map:
             raise ValueError("sapiens2_identity_cache_map requires sapiens2_identity_reference_map")
         unknown_cache_ids = set(cache_map) - set(reference_map)
@@ -174,7 +179,8 @@ class IdentityAnchorConfig:
             ramp_steps=ramp_steps,
             similarity_mode=similarity_mode,
             decode_mode=decode_mode,
-            keep_loaded=_config_bool(config, "sapiens2_identity_keep_loaded", False),
+            keep_loaded=keep_loaded,
+            reload_each_event=reload_each_event,
             max_reference_images=max_reference_images,
             local_files_only=_config_bool(config, "local_files_only", False),
             precision=precision,
@@ -300,7 +306,9 @@ class IdentityReferencePreflight:
                 total_requests += len(requests)
                 total_hits += hits
         finally:
-            if not self.config.keep_loaded:
+            if self.config.reload_each_event:
+                self.teacher_manager.unload()
+            elif not self.config.keep_loaded:
                 self.teacher_manager.offload()
         hit_rate = total_hits / total_requests if total_requests else 1.0
         return IdentityReferenceTargets(targets_by_backend, hit_rate, total_requests)
@@ -350,7 +358,9 @@ class IdentityAnchor:
         self,
         *,
         cache: AtomicTensorCache,
-        teacher: Sapiens2PretrainTeacher,
+        teacher: Sapiens2PretrainTeacher | None,
+        teacher_loader: Callable[[torch.device], Sapiens2PretrainTeacher] | None = None,
+        teacher_unloader: Callable[[], None] | None = None,
         feature_layer: str = "last_hidden_state",
         accelerator=None,
         heartbeat_callback: Callable[[dict], None] | None = None,
@@ -567,7 +577,9 @@ class IdentityAnchorRegularizer:
     def __init__(
         self,
         *,
-        teacher: Sapiens2PretrainTeacher,
+        teacher: Sapiens2PretrainTeacher | None,
+        teacher_loader: Callable[[torch.device], Sapiens2PretrainTeacher] | None = None,
+        teacher_unloader: Callable[[], None] | None = None,
         enabled: bool = False,
         weight: float = 0.05,
         every_n_steps: int = 10,
@@ -578,6 +590,7 @@ class IdentityAnchorRegularizer:
         decode_mode: str = "vae",
         similarity_mode: str = "nearest",
         keep_loaded: bool = False,
+        reload_each_event: bool = False,
         teacher_input_scale: float = 1.0,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -591,6 +604,12 @@ class IdentityAnchorRegularizer:
             raise ValueError("identity anchor decode_mode must be 'vae' or 'tae'")
         if similarity_mode not in {"nearest", "centroid"}:
             raise ValueError("identity anchor similarity_mode must be 'nearest' or 'centroid'")
+        if keep_loaded and reload_each_event:
+            raise ValueError("identity anchor keep-loaded and reload-each-event modes are mutually exclusive")
+        if reload_each_event and (teacher_loader is None or teacher_unloader is None):
+            raise ValueError("identity anchor reload-each-event mode requires teacher load and unload callbacks")
+        if teacher is None and not reload_each_event:
+            raise ValueError("identity anchor requires a teacher unless reload-each-event mode is enabled")
         if not 0.25 <= float(teacher_input_scale) <= 1.0:
             raise ValueError("identity anchor teacher input scale must be between 0.25 and 1.0")
         self.teacher = teacher
@@ -604,9 +623,13 @@ class IdentityAnchorRegularizer:
         self.decode_mode = decode_mode
         self.similarity_mode = similarity_mode
         self.keep_loaded = bool(keep_loaded)
+        self.reload_each_event = bool(reload_each_event)
+        self.teacher_loader = teacher_loader
+        self.teacher_unloader = teacher_unloader
         self.teacher_input_scale = float(teacher_input_scale)
         self.clock = clock
-        self.teacher.model.eval().requires_grad_(False)
+        if self.teacher is not None:
+            self.teacher.model.eval().requires_grad_(False)
         task = PeriodicAuxiliary(
             name="sapiens2_identity",
             every_n_steps=every_n_steps,
@@ -693,13 +716,28 @@ class IdentityAnchorRegularizer:
             return
 
         def offload(gradient):
-            self.teacher.offload()
+            self._release_teacher()
             return gradient
 
         if images.requires_grad:
             images.register_hook(offload)
         else:
+            self._release_teacher()
+
+    def _release_teacher(self) -> None:
+        if self.reload_each_event:
+            self.teacher_unloader()
+            self.teacher = None
+        elif self.teacher is not None:
             self.teacher.offload()
+
+    def _teacher_for_event(self, device: torch.device) -> Sapiens2PretrainTeacher:
+        if self.reload_each_event:
+            self.teacher = self.teacher_loader(device)
+            self.teacher.model.eval().requires_grad_(False)
+        if self.teacher is None:
+            raise RuntimeError("Sapiens2 identity teacher is unavailable")
+        return self.teacher.to(device)
 
     def compute_loss(
         self,
@@ -745,7 +783,7 @@ class IdentityAnchorRegularizer:
         )
         decode_seconds = max(0.0, self.clock() - decode_started)
 
-        self.teacher.to(images.device)
+        teacher = self._teacher_for_event(images.device)
         teacher_started = self.clock()
         try:
             saved_tensor_context = (
@@ -753,19 +791,19 @@ class IdentityAnchorRegularizer:
             )
             with saved_tensor_context:
                 predicted_features = _pool_identity_features(
-                    self.teacher.features(images, input_scale=self.teacher_input_scale)
+                    teacher.features(images, input_scale=self.teacher_input_scale)
                 )
             teacher_seconds = max(0.0, self.clock() - teacher_started)
             raw_loss, backend_count = self._identity_raw_loss(predicted_features, targets, prepared_batch)
         except BaseException:
             if not self.keep_loaded:
-                self.teacher.offload()
+                self._release_teacher()
             raise
         effective_weight = self._effective_weight(optimizer_step)
         identity_loss = raw_loss * effective_weight
         if not torch.isfinite(identity_loss):
             if not self.keep_loaded:
-                self.teacher.offload()
+                self._release_teacher()
             raise FloatingPointError("Sapiens2 identity loss is non-finite")
         self._offload_after_backward(images)
 

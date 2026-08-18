@@ -107,6 +107,7 @@ DEFAULT_EXPERIMENTAL_FEATURES: Tuple[ExperimentalFeature, ...] = (
             "sapiens2_identity_similarity_mode",
             "sapiens2_identity_decode_mode",
             "sapiens2_identity_keep_loaded",
+            "sapiens2_identity_reload_each_event",
             "sapiens2_identity_max_reference_images",
             "sapiens2_identity_teacher_input_scale",
             "sapiens2_precision",
