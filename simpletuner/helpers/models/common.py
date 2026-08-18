@@ -6518,6 +6518,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             decode_mode=identity_config.decode_mode,
             similarity_mode=identity_config.similarity_mode,
             keep_loaded=identity_config.keep_loaded,
+            teacher_input_scale=identity_config.teacher_input_scale,
         )
 
     def _init_dense_anchor_regularizer(self) -> None:
@@ -6564,6 +6565,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
                 decode_mode=dense_config.decode_mode,
                 keep_loaded=dense_config.keep_loaded,
                 saved_tensor_gpu_budget_mb=dense_config.saved_tensor_gpu_budget_mb,
+                teacher_input_scale=dense_config.teacher_input_scale,
                 local_files_only=dense_config.local_files_only,
                 asset_specs=dense_config.asset_specs,
             )

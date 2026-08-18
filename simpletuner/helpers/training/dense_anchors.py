@@ -306,6 +306,7 @@ class DenseAnchorConfig:
     prefetch_teachers: bool = False
     saved_tensor_gpu_budget_mb: int = 0
     compile_teacher: bool = False
+    teacher_input_scale: float = 1.0
 
     @classmethod
     def from_config(cls, config: Any) -> "DenseAnchorConfig":
@@ -339,6 +340,7 @@ class DenseAnchorConfig:
             _config_value(config, "sapiens2_dense_saved_tensor_gpu_budget_mb", 0)
         )
         compile_teacher = _config_bool(config, "sapiens2_dense_compile", False)
+        teacher_input_scale = float(_config_value(config, "sapiens2_dense_teacher_input_scale", 1.0))
         if weight < 0 or any(value < 0 for value in task_weights.values()):
             raise ValueError("Sapiens2 dense weights must be non-negative")
         if start_step < 0 or end_step < 0 or (end_step and end_step < start_step):
@@ -353,6 +355,8 @@ class DenseAnchorConfig:
             raise ValueError("Sapiens2 dense teacher cache must be 'none' or 'cpu'")
         if saved_tensor_gpu_budget_mb < 0:
             raise ValueError("Sapiens2 dense saved-tensor GPU budget must be non-negative")
+        if not 0.25 <= teacher_input_scale <= 1.0:
+            raise ValueError("Sapiens2 dense teacher input scale must be between 0.25 and 1.0")
         if enabled and not strict_targets:
             raise ValueError("enabled Sapiens2 dense anchoring requires strict complete targets")
         if enabled and not predict_x0:
@@ -387,6 +391,7 @@ class DenseAnchorConfig:
             prefetch_teachers=prefetch_teachers,
             saved_tensor_gpu_budget_mb=saved_tensor_gpu_budget_mb,
             compile_teacher=compile_teacher,
+            teacher_input_scale=teacher_input_scale,
         )
 
     def resolved_cache_dir(self) -> Path:
@@ -1223,6 +1228,7 @@ class DenseAnchorRegularizer:
         decode_mode: str = "tae",
         keep_loaded: bool = False,
         saved_tensor_gpu_budget_mb: int = 0,
+        teacher_input_scale: float = 1.0,
         local_files_only: bool = False,
         asset_specs: Mapping[DenseTask | str, Sapiens2DenseAssetSpec] | None = None,
         clock: Callable[[], float] = time.perf_counter,
@@ -1252,6 +1258,9 @@ class DenseAnchorRegularizer:
         self.decode_mode = decode_mode
         self.keep_loaded = bool(keep_loaded)
         self.saved_tensor_gpu_budget_mb = int(saved_tensor_gpu_budget_mb)
+        self.teacher_input_scale = float(teacher_input_scale)
+        if not 0.25 <= self.teacher_input_scale <= 1.0:
+            raise ValueError("dense anchor teacher input scale must be between 0.25 and 1.0")
         self.local_files_only = bool(local_files_only)
         supplied_assets = asset_specs or SAPIENS2_DENSE_1B_ASSETS
         self.asset_specs = {DenseTask(task): spec for task, spec in supplied_assets.items()}
@@ -1371,7 +1380,11 @@ class DenseAnchorRegularizer:
                 policy=saved_tensor_policy,
             )
             with saved_tensor_context:
-                prediction = teacher.prediction(images, output_size=tuple(target.shape[-2:]))
+                prediction = teacher.prediction(
+                    images,
+                    output_size=tuple(target.shape[-2:]),
+                    input_scale=self.teacher_input_scale,
+                )
             metrics["sapiens2_dense/teacher_seconds"] = max(0.0, self.clock() - teacher_started)
             if saved_tensor_policy is not None:
                 metrics["sapiens2_dense/saved_tensor_gpu_mb"] = saved_tensor_policy.retained_bytes / (1024 * 1024)

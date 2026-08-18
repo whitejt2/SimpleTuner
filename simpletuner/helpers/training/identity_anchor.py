@@ -100,6 +100,7 @@ class IdentityAnchorConfig:
     max_reference_images: int = 64
     local_files_only: bool = False
     precision: str = "auto"
+    teacher_input_scale: float = 1.0
 
     @classmethod
     def from_config(cls, config: Any) -> "IdentityAnchorConfig":
@@ -131,6 +132,7 @@ class IdentityAnchorConfig:
         ).strip().lower()
         decode_mode = str(_config_value(config, "sapiens2_identity_decode_mode", "tae")).strip().lower()
         precision = str(_config_value(config, "sapiens2_precision", "auto")).strip().lower()
+        teacher_input_scale = float(_config_value(config, "sapiens2_identity_teacher_input_scale", 1.0))
         if weight < 0:
             raise ValueError("Sapiens2 identity weight must be non-negative")
         if start_step < 0 or end_step < 0 or ramp_start_step < 0 or ramp_steps < 0:
@@ -147,6 +149,8 @@ class IdentityAnchorConfig:
             raise ValueError("Sapiens2 identity decode mode must be 'tae' or 'vae'")
         if precision not in {"auto", "bf16", "nf4-bnb", "fp8-torchao"}:
             raise ValueError("Sapiens2 precision must be 'auto', 'bf16', 'nf4-bnb', or 'fp8-torchao'")
+        if not 0.25 <= teacher_input_scale <= 1.0:
+            raise ValueError("Sapiens2 identity teacher input scale must be between 0.25 and 1.0")
         if cache_map and not reference_map:
             raise ValueError("sapiens2_identity_cache_map requires sapiens2_identity_reference_map")
         unknown_cache_ids = set(cache_map) - set(reference_map)
@@ -174,6 +178,7 @@ class IdentityAnchorConfig:
             max_reference_images=max_reference_images,
             local_files_only=_config_bool(config, "local_files_only", False),
             precision=precision,
+            teacher_input_scale=teacher_input_scale,
         )
 
     def resolved_cache_dir(self) -> Path:
@@ -573,6 +578,7 @@ class IdentityAnchorRegularizer:
         decode_mode: str = "vae",
         similarity_mode: str = "nearest",
         keep_loaded: bool = False,
+        teacher_input_scale: float = 1.0,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         if weight < 0:
@@ -585,6 +591,8 @@ class IdentityAnchorRegularizer:
             raise ValueError("identity anchor decode_mode must be 'vae' or 'tae'")
         if similarity_mode not in {"nearest", "centroid"}:
             raise ValueError("identity anchor similarity_mode must be 'nearest' or 'centroid'")
+        if not 0.25 <= float(teacher_input_scale) <= 1.0:
+            raise ValueError("identity anchor teacher input scale must be between 0.25 and 1.0")
         self.teacher = teacher
         self.enabled = bool(enabled and weight > 0)
         self.weight = float(weight)
@@ -596,6 +604,7 @@ class IdentityAnchorRegularizer:
         self.decode_mode = decode_mode
         self.similarity_mode = similarity_mode
         self.keep_loaded = bool(keep_loaded)
+        self.teacher_input_scale = float(teacher_input_scale)
         self.clock = clock
         self.teacher.model.eval().requires_grad_(False)
         task = PeriodicAuxiliary(
@@ -743,7 +752,9 @@ class IdentityAnchorRegularizer:
                 torch.autograd.graph.save_on_cpu(pin_memory=False) if images.device.type == "cuda" else nullcontext()
             )
             with saved_tensor_context:
-                predicted_features = _pool_identity_features(self.teacher.features(images))
+                predicted_features = _pool_identity_features(
+                    self.teacher.features(images, input_scale=self.teacher_input_scale)
+                )
             teacher_seconds = max(0.0, self.clock() - teacher_started)
             raw_loss, backend_count = self._identity_raw_loss(predicted_features, targets, prepared_batch)
         except BaseException:
