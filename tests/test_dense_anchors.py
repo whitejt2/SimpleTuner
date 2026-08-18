@@ -1015,6 +1015,9 @@ class StubIdentityRegularizer:
         self.teacher = SimpleNamespace(offload_calls=0)
         self.teacher.offload = lambda: setattr(self.teacher, "offload_calls", self.teacher.offload_calls + 1)
 
+    def release_teacher(self):
+        self.teacher.offload()
+
     def compute_loss(self, *, global_step, event_due, **kwargs):
         del kwargs
         self.calls.append((global_step + 1, event_due))

@@ -716,19 +716,21 @@ class IdentityAnchorRegularizer:
             return
 
         def offload(gradient):
-            self._release_teacher()
+            self.release_teacher()
             return gradient
 
         if images.requires_grad:
             images.register_hook(offload)
         else:
-            self._release_teacher()
+            self.release_teacher()
 
-    def _release_teacher(self) -> None:
+    def release_teacher(self) -> None:
+        if self.teacher is None:
+            return
         if self.reload_each_event:
             self.teacher_unloader()
             self.teacher = None
-        elif self.teacher is not None:
+        else:
             self.teacher.offload()
 
     def _teacher_for_event(self, device: torch.device) -> Sapiens2PretrainTeacher:
@@ -797,13 +799,13 @@ class IdentityAnchorRegularizer:
             raw_loss, backend_count = self._identity_raw_loss(predicted_features, targets, prepared_batch)
         except BaseException:
             if not self.keep_loaded:
-                self._release_teacher()
+                self.release_teacher()
             raise
         effective_weight = self._effective_weight(optimizer_step)
         identity_loss = raw_loss * effective_weight
         if not torch.isfinite(identity_loss):
             if not self.keep_loaded:
-                self._release_teacher()
+                self.release_teacher()
             raise FloatingPointError("Sapiens2 identity loss is non-finite")
         self._offload_after_backward(images)
 

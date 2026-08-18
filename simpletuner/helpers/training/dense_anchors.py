@@ -1557,7 +1557,7 @@ class Sapiens2AnchorCoordinator:
             )
         elif event.name == "sapiens2_dense" and event.variant is not None:
             if self.identity_regularizer is not None:
-                self.identity_regularizer.teacher.offload()
+                self.identity_regularizer.release_teacher()
             loss, metrics = self.dense_regularizer.compute_loss(
                 task=DenseTask(event.variant),
                 foundation=foundation,
