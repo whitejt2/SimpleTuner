@@ -39,7 +39,7 @@ The environment is named `KREA2-1024-Cold-Epoch-Benchmark` and writes to `/home/
 - LoRA save format: `comfyui`.
 - Schedule: `num_train_epochs=1`, `max_train_steps=0`, batch size 1, and no dataset repeats. With 138 source images and default gradient accumulation 1, the expected epoch is approximately 138 optimizer steps.
 - Dataset and validation resolution: 1024x1024.
-- W&B: enabled with project `krea2-cold-start-benchmark` and run `krea2-1024-sapiens2-cold-epoch`.
+- W&B: enabled with project `krea2-cold-start-benchmark` and run `krea2-1024-sapiens2-cold-epoch`. If no API credential exists at launch, the server is started with `WANDB_MODE=offline`; the complete local run remains syncable after login rather than failing or prompting during the benchmark.
 - Sapiens2 Identity Anchor: enabled with the dataset directory as the identity reference directory and the pinned Pretrain 1B teacher.
 - Sapiens2 Dense Anchors: enabled for exactly `seg,normal,pointmap`, using pinned 1B teachers. Pose and Matting are disabled.
 - Run-specific identity and dense target caches live beneath the new output directory and start absent.

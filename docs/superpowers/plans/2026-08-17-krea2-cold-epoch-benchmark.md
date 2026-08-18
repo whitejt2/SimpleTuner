@@ -86,6 +86,7 @@
 - [ ] Confirm the new output directory does not exist and only the six allowed model repositories are present.
 - [ ] Restart the background server and require HTTP 200 from `/health`, `/web/trainer`, and the environments/config endpoint.
 - [ ] Confirm the new environment appears in the live UI and the old experimental environment does not.
+- [ ] Detect W&B authentication without printing credentials. If absent, restart the server with `WANDB_MODE=offline` and verify the worker will inherit it.
 - [ ] Commit the completed operational record and merge it into `main`; push `main` to `origin`.
 
 ### Task 6: Launch and measure the cold epoch
