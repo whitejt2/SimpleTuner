@@ -6501,10 +6501,7 @@ class Trainer:
             dict(prepared_batch)
         )
         context_parallel_topology = getattr(self, "_context_parallel_topology", None)
-        try:
-            self.accelerator.backward(scale_standalone_context_parallel_loss(loss, context_parallel_topology))
-        finally:
-            self.model.finalize_auxiliary_backward()
+        self.accelerator.backward(scale_standalone_context_parallel_loss(loss, context_parallel_topology))
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         elapsed = time.perf_counter() - start_time
@@ -7443,10 +7440,7 @@ class Trainer:
                         if self._ramtorch_sync_enabled():
                             torch.cuda.synchronize()
                         backward_loss = scale_standalone_context_parallel_loss(loss, self._context_parallel_topology)
-                        try:
-                            self.accelerator.backward(backward_loss)
-                        finally:
-                            self.model.finalize_auxiliary_backward()
+                        self.accelerator.backward(backward_loss)
                         if self._ramtorch_sync_enabled():
                             torch.cuda.synchronize()
 
