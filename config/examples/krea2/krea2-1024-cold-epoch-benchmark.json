@@ -13,6 +13,7 @@
   "eval_loss_disable": true,
   "find_unused_parameters": false,
   "gradient_checkpointing": true,
+  "gradient_checkpointing_offload_attention": true,
   "group_offload_to_disk_path": "",
   "hub_model_id": "simpletuner-example-krea2-peft-lora",
   "learning_rate": 0.0001,
