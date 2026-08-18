@@ -8,6 +8,7 @@
   "compress_disk_cache": false,
   "data_backend_config": "/home/simpletuner/.simpletuner/config/KREA2-1024-Cold-Epoch-Benchmark/multidatabackend-krea2-1024.json",
   "disable_bucket_pruning": true,
+  "disable_benchmark": true,
   "disable_multiline_split": false,
   "dynamo_mode": "",
   "eval_loss_disable": true,
