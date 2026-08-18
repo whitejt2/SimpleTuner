@@ -30,8 +30,11 @@
   "num_train_epochs": 1,
   "optimizer": "optimi-adamw",
   "output_dir": "/home/simpletuner/.simpletuner/output/benchmarks/krea2-1024-cold-epoch",
+  "override_dataset_config": true,
+  "pretrained_vae_model_name_or_path": "",
   "pretrained_model_name_or_path": "krea/Krea-2-Raw",
   "report_to": "wandb",
+  "resume_from_checkpoint": "",
   "resolution": 1024,
   "sapiens2_dense_anchor_enabled": true,
   "sapiens2_dense_anchor_tasks": [
