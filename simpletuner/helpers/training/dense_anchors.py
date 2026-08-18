@@ -46,7 +46,11 @@ from simpletuner.helpers.training.auxiliary_schedule import (
     AuxiliarySchedule,
     PeriodicAuxiliary,
 )
-from simpletuner.helpers.training.identity_anchor import decode_clean_latents, estimate_clean_latents
+from simpletuner.helpers.training.identity_anchor import (
+    decode_clean_latents,
+    estimate_clean_latents,
+    stage_loss_gradient_at_tensor,
+)
 from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_DENSE_1B_ASSETS,
     Sapiens2DenseAssetSpec,
@@ -1448,6 +1452,10 @@ class DenseAnchorRegularizer:
             metrics.get("sapiens2_dense/saved_tensor_cpu_mb", 0.0),
         )
         self._unload_after_backward(images, metrics, task)
+        model_prediction = model_output.get("model_prediction")
+        if model_prediction is None:
+            raise ValueError("dense anchoring requires model_prediction for staged backward")
+        loss = stage_loss_gradient_at_tensor(loss, model_prediction)
         return loss, metrics
 
 
