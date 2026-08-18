@@ -271,6 +271,50 @@ class DenseTeacherPreprocessTests(unittest.TestCase):
         self.assertEqual((1, 3, 1024, 768), tuple(default.shape))
         self.assertIsNotNone(images.grad)
 
+    def test_scaled_pointmap_upsamples_only_scale_head_feature_grid(self):
+        class FakePointmapModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = torch.nn.Parameter(torch.ones(()), requires_grad=False)
+                self.config = SimpleNamespace(patch_size=16, num_register_tokens=0)
+                self.scale_shapes = []
+                self.model = self._backbone
+                self.decode_head = lambda feature_map: torch.nn.functional.interpolate(
+                    feature_map[:, :3], size=(4, 2), mode="bilinear", align_corners=False
+                )
+                self.scale_head = self._scale_head
+
+            def forward(self, **_kwargs):
+                raise AssertionError("scaled pointmap prediction must bypass the fixed-grid forward")
+
+            def _backbone(self, pixel_values):
+                feature_map = torch.nn.functional.adaptive_avg_pool2d(pixel_values, (2, 1))
+                tokens = feature_map.flatten(2).transpose(1, 2)
+                cls = torch.zeros(tokens.shape[0], 1, tokens.shape[2], device=tokens.device, dtype=tokens.dtype)
+                return SimpleNamespace(last_hidden_state=torch.cat((cls, tokens), dim=1))
+
+            def _scale_head(self, feature_map):
+                self.scale_shapes.append(tuple(feature_map.shape[-2:]))
+                return feature_map.mean(dim=(1, 2, 3), keepdim=True).abs() + 1.0
+
+        model = FakePointmapModel()
+        teacher = Sapiens2DenseTeacher(
+            model,
+            SAPIENS2_DENSE_1B_ASSETS["pointmap"],
+            Sapiens2DensePreprocessSpec(DenseTask.POINTMAP),
+        )
+        teacher.preprocess = lambda images, input_scale=1.0: torch.nn.functional.interpolate(
+            images, size=(32, 16), mode="bilinear", align_corners=False
+        )
+        images = torch.rand(1, 3, 8, 6, requires_grad=True)
+
+        prediction = teacher.prediction(images, output_size=(8, 6), input_scale=0.5)
+        prediction.sum().backward()
+
+        self.assertEqual([(64, 48)], model.scale_shapes)
+        self.assertEqual((1, 3, 8, 6), tuple(prediction.shape))
+        self.assertIsNotNone(images.grad)
+
 
 class FakeDenseTeacher:
     def __init__(self, asset, calls, delay=0.0, fail_task=None):

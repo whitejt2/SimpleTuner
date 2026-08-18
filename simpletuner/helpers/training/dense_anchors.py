@@ -527,8 +527,36 @@ class Sapiens2DenseTeacher:
         output_size: tuple[int, int],
         input_scale: float = 1.0,
     ) -> torch.Tensor:
-        output = self.model(pixel_values=self.preprocess(images, input_scale=input_scale))
+        prepared = self.preprocess(images, input_scale=input_scale)
+        if self.adapter.task is DenseTask.POINTMAP and input_scale < 1.0:
+            output = self._scaled_pointmap_output(prepared)
+        else:
+            output = self.model(pixel_values=prepared)
         return self.adapter.resize_prediction(self.adapter.extract(output), output_size)
+
+    def _scaled_pointmap_output(self, pixel_values: torch.Tensor) -> Mapping[str, torch.Tensor | None]:
+        """Run a flexible pointmap grid while preserving the fixed-grid metric scale head."""
+        outputs = self.model.model(pixel_values)
+        patch_size = self.model.config.patch_size
+        if isinstance(patch_size, int):
+            patch_height = patch_width = patch_size
+        else:
+            patch_height, patch_width = patch_size
+        batch_size, _, height, width = pixel_values.shape
+        grid_height, grid_width = height // patch_height, width // patch_width
+        patch_tokens = outputs.last_hidden_state[:, 1 + self.model.config.num_register_tokens :]
+        feature_map = patch_tokens.transpose(1, 2).reshape(batch_size, -1, grid_height, grid_width)
+        pointmaps = self.model.decode_head(feature_map)
+
+        scale_head = self.model.scale_head
+        if isinstance(scale_head, torch.nn.Identity):
+            scales = None
+        else:
+            official_height, official_width = self.preprocess_spec.size
+            official_grid = (official_height // patch_height, official_width // patch_width)
+            scale_features = F.interpolate(feature_map, size=official_grid, mode="bilinear", align_corners=False)
+            scales = scale_head(scale_features)
+        return {"pointmaps": pointmaps, "scales": scales}
 
 
 class Sapiens2DenseTeacherManager:
