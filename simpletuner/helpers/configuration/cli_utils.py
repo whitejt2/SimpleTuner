@@ -261,6 +261,11 @@ def mapping_to_cli_args(
             continue
 
         if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+            if field is not None and getattr(field, "custom_component", None) == "checkbox_group":
+                items = [str(item).strip() for item in value if str(item).strip()]
+                if items:
+                    cli_args.append(_format_key_value(key, ",".join(items)))
+                continue
             for item in value:
                 item_str = str(item).strip()
                 if item_str:

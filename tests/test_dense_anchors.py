@@ -26,6 +26,7 @@ from simpletuner.helpers.training.dense_anchors import (
 )
 from simpletuner.helpers.training.auxiliary_cache import AtomicTensorCache
 from simpletuner.helpers.models.common import ImageModelFoundation, PredictionTypes
+from simpletuner.simpletuner_sdk.server.services.field_registry.registry import FieldRegistry
 from simpletuner.helpers.training.sapiens2 import (
     SAPIENS2_DENSE_1B_ASSETS,
     Sapiens2DenseAssetSpec,
@@ -64,6 +65,17 @@ class DenseAssetSpecTests(unittest.TestCase):
 
 
 class DenseAnchorConfigTests(unittest.TestCase):
+    def test_optimized_dense_controls_are_exposed_in_ui_registry(self):
+        registry = FieldRegistry()
+        for name in (
+            "sapiens2_dense_teacher_cache",
+            "sapiens2_dense_prefetch_teachers",
+            "sapiens2_dense_saved_tensor_gpu_budget_mb",
+            "sapiens2_dense_compile",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNotNone(registry.get_field(name))
+
     def test_globally_disabled_defaults_still_resolve_all_exact_1b_assets(self):
         config = DenseAnchorConfig.from_config({})
 
@@ -95,6 +107,21 @@ class DenseAnchorConfigTests(unittest.TestCase):
         self.assertEqual(0.75, config.task_weights[DenseTask.POSE])
         self.assertEqual("/private/cache", config.target_cache_dir)
         self.assertEqual((16, 160), (config.start_step, config.end_step))
+
+    def test_optimized_runtime_options_are_parsed(self):
+        config = DenseAnchorConfig.from_config(
+            {
+                "sapiens2_dense_teacher_cache": "cpu",
+                "sapiens2_dense_prefetch_teachers": True,
+                "sapiens2_dense_saved_tensor_gpu_budget_mb": 256,
+                "sapiens2_dense_compile": True,
+            }
+        )
+
+        self.assertEqual("cpu", config.teacher_cache)
+        self.assertTrue(config.prefetch_teachers)
+        self.assertEqual(256, config.saved_tensor_gpu_budget_mb)
+        self.assertTrue(config.compile_teacher)
 
     def test_non_1b_duplicate_or_non_x0_config_is_rejected(self):
         invalid = (
@@ -602,6 +629,7 @@ class DenseTeacherManagerTests(unittest.TestCase):
     def test_manager_requires_unload_before_switching_tasks(self):
         loaded = []
         cleared = []
+        trimmed = []
 
         def load_processor(repo_id, **kwargs):
             del kwargs
@@ -618,6 +646,7 @@ class DenseTeacherManagerTests(unittest.TestCase):
                 model_loader=load_model,
                 processor_loader=load_processor,
                 cache_clearer=lambda: cleared.append(True),
+                heap_trimmer=lambda: trimmed.append(True),
             )
             pose = manager.load(spec=SAPIENS2_DENSE_1B_ASSETS["pose"], device="cpu")
             self.assertEqual("pose", pose.asset.task)
@@ -631,7 +660,51 @@ class DenseTeacherManagerTests(unittest.TestCase):
         self.assertEqual(2, len(loaded))
         self.assertEqual(["pose", "seg"], [entry[2] for entry in loaded])
         self.assertEqual([True, True], cleared)
+        self.assertEqual([True, True], trimmed)
         self.assertIsNone(manager.teacher)
+
+    def test_cpu_cache_reuses_quantized_teacher_when_task_rotates_back(self):
+        loaded = []
+
+        def load_processor(repo_id, **kwargs):
+            del kwargs
+            task = repo_id.removeprefix("facebook/sapiens2-").removesuffix("-1b")
+            return self._processor(task)
+
+        def load_model(repo_id, **kwargs):
+            loaded.append((repo_id, kwargs["task"]))
+            return torch.nn.Conv2d(3, 3, 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = Sapiens2DenseTeacherManager(
+                cache_dir=directory,
+                model_loader=load_model,
+                processor_loader=load_processor,
+                cache_teachers=True,
+            )
+            pose = manager.load(spec=SAPIENS2_DENSE_1B_ASSETS["pose"], device="cpu")
+            manager.unload()
+            manager.load(spec=SAPIENS2_DENSE_1B_ASSETS["seg"], device="cpu")
+            manager.unload()
+            pose_again = manager.load(spec=SAPIENS2_DENSE_1B_ASSETS["pose"], device="cpu")
+            manager.clear()
+
+        self.assertIs(pose, pose_again)
+        self.assertEqual(["pose", "seg"], [task for _, task in loaded])
+
+
+class DenseSavedTensorPolicyTests(unittest.TestCase):
+    def test_gpu_budget_retains_only_small_tensors_until_budget_is_full(self):
+        from simpletuner.helpers.training.dense_anchors import _DenseSavedTensorPolicy
+
+        policy = _DenseSavedTensorPolicy(gpu_budget_bytes=10, max_retained_tensor_bytes=6)
+
+        self.assertTrue(policy.retain(4))
+        self.assertFalse(policy.retain(7))
+        self.assertTrue(policy.retain(6))
+        self.assertFalse(policy.retain(1))
+        self.assertEqual(10, policy.retained_bytes)
+        self.assertEqual(8, policy.offloaded_bytes)
 
 
 class DifferentiableDenseTeacher:
@@ -709,6 +782,36 @@ class FakeDenseFoundation:
 
 
 class DenseAnchorRuntimeTests(unittest.TestCase):
+    def test_dense_step_persists_forward_and_backward_timing_log(self):
+        task = DenseTask.NORMAL
+        manager = DifferentiableDenseManager()
+        regularizer = DenseAnchorRegularizer(
+            teacher_manager=manager,
+            tasks=(task,),
+            weight=0.1,
+            decode_mode="tae",
+        )
+        prediction = torch.randn(1, 3, 2, 2, requires_grad=True)
+        prepared = {
+            "noisy_latents": torch.zeros_like(prediction),
+            "sapiens2_dense_targets": {task.value: self._target(task)},
+            "sapiens2_dense_masks": {task.value: torch.ones(1, 1, 2, 2)},
+        }
+
+        with patch("simpletuner.helpers.training.dense_anchors.logger") as logger:
+            loss, _ = regularizer.compute_loss(
+                task=task,
+                foundation=FakeDenseFoundation(),
+                model_output={"model_prediction": prediction},
+                prepared_batch=prepared,
+                optimizer_step=8,
+            )
+            loss.backward()
+
+        messages = [call.args[0] for call in logger.info.call_args_list]
+        self.assertTrue(any(message.startswith("Sapiens2 dense forward timing:") for message in messages))
+        self.assertTrue(any(message.startswith("Sapiens2 dense backward timing:") for message in messages))
+
     def test_cuda_teacher_activation_offload_uses_pageable_cpu_memory(self):
         from simpletuner.helpers.training.dense_anchors import _dense_teacher_saved_tensor_context
 
@@ -891,6 +994,50 @@ class Sapiens2AnchorCoordinatorTests(unittest.TestCase):
         )
         self.assertEqual([(41, DenseTask.MATTING)], resumed_dense.calls)
 
+    def test_coordinator_resume_migrates_only_dense_variant_selection(self):
+        dense = StubDenseRegularizer()
+        dense.tasks = (DenseTask.SEG, DenseTask.NORMAL, DenseTask.POINTMAP)
+        resumed = Sapiens2AnchorCoordinator(
+            identity_regularizer=StubIdentityRegularizer(),
+            dense_regularizer=dense,
+        )
+        state = resumed.state_dict()
+        schedule = state["schedule"]
+        schedule["last_optimizer_step"] = 200
+        schedule["next_sequence"] = 45
+        schedule["rotation_indices"]["sapiens2_dense"] = 25
+        schedule["tasks"][1]["variants"] = ["pointmap"]
+        schedule["pending_events"] = [
+            {
+                "name": "sapiens2_dense",
+                "due_step": 200,
+                "priority": 20,
+                "sequence": 44,
+                "variant": "pointmap",
+            }
+        ]
+
+        resumed.load_state_dict(state)
+        resumed.compute_loss(
+            foundation=object(),
+            model_output={},
+            prepared_batch={},
+            global_step=200,
+            optimizer_step_boundary=True,
+        )
+        resumed.compute_loss(
+            foundation=object(),
+            model_output={},
+            prepared_batch={},
+            global_step=207,
+            optimizer_step_boundary=True,
+        )
+
+        self.assertEqual(
+            [(201, DenseTask.POINTMAP), (208, DenseTask.NORMAL)],
+            dense.calls,
+        )
+
 
 class ConcreteImageFoundation(ImageModelFoundation):
     def model_predict(self, prepared_batch, custom_timesteps=None):
@@ -1025,6 +1172,45 @@ class DenseFoundationIntegrationTests(unittest.TestCase):
 
         self.assertIs(target_set, foundation._dense_target_set)
         self.assertEqual(DENSE_TASK_ORDER, foundation.dense_anchor_regularizer.tasks)
+
+    def test_optimized_dense_config_caches_prefetches_and_sets_saved_tensor_budget(self):
+        config = SimpleNamespace(
+            sapiens2_dense_anchor_enabled=True,
+            sapiens2_dense_anchor_tasks="seg,normal,pointmap",
+            sapiens2_dense_teacher_cache="cpu",
+            sapiens2_dense_prefetch_teachers=True,
+            sapiens2_dense_saved_tensor_gpu_budget_mb=256,
+            sapiens2_dense_compile=False,
+        )
+        foundation = self._foundation(config)
+        target_set = DenseTargetSet({}, {}, 1.0, 1, 3)
+
+        with (
+            patch("simpletuner.helpers.models.common.Sapiens2DenseTeacherManager") as manager_class,
+            patch("simpletuner.helpers.models.common.DenseTargetRequestBuilder") as builder,
+            patch("simpletuner.helpers.models.common.DenseTargetPreflight") as preflight,
+        ):
+            builder.return_value.build.return_value = (object(),)
+            preflight.return_value.prepare.return_value = target_set
+            ImageModelFoundation._init_dense_anchor_regularizer(foundation)
+            ImageModelFoundation._init_sapiens2_anchor_coordinator(foundation)
+
+        manager_class.assert_called_once_with(
+            cache_dir="~/.cache/huggingface/hub",
+            precision="auto",
+            cache_teachers=True,
+            compile_teacher=False,
+        )
+        specs = tuple(
+            foundation.dense_anchor_regularizer.asset_specs[task]
+            for task in (DenseTask.SEG, DenseTask.NORMAL, DenseTask.POINTMAP)
+        )
+        manager_class.return_value.prefetch.assert_called_once_with(
+            specs,
+            device=torch.device("cpu"),
+            local_files_only=False,
+        )
+        self.assertEqual(256, foundation.dense_anchor_regularizer.saved_tensor_gpu_budget_mb)
         self.assertEqual(8, foundation.dense_anchor_regularizer.every_n_steps)
         self.assertIsNotNone(foundation.sapiens2_anchor_coordinator)
         self.assertTrue(foundation.sapiens2_anchor_coordinator.enabled)

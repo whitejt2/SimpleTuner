@@ -378,6 +378,7 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
             choices=[
                 {"value": "auto", "label": "Auto (NF4 on low-VRAM GPUs)"},
                 {"value": "nf4-bnb", "label": "NF4 (BitsAndBytes)"},
+                {"value": "fp8-torchao", "label": "FP8 dynamic activations (TorchAO, experimental)"},
                 {"value": "bf16", "label": "BF16"},
             ],
             help_text="Weight precision shared by Sapiens2 identity and dense teachers.",
@@ -491,8 +492,77 @@ def register_loss_fields(registry: "FieldRegistry") -> None:
                 importance=ImportanceLevel.EXPERIMENTAL,
                 order=order,
                 documentation=f"OPTIONS.md#--{name}",
+        )
+    )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_teacher_cache",
+            arg_name="--sapiens2_dense_teacher_cache",
+            ui_label="Dense Teacher Cache",
+            field_type=FieldType.SELECT,
+            tab="training",
+            section="loss_functions",
+            default_value="none",
+            choices=[
+                {"value": "none", "label": "Reload each task"},
+                {"value": "cpu", "label": "CPU-resident quantized cache"},
+            ],
+            dependencies=dense_dependency,
+            help_text="Keep quantized dense teachers in system RAM and reuse them when their task rotates back.",
+            tooltip="Avoids repeated checkpoint deserialization and NF4 quantization at the cost of system RAM.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.361,
+        )
+    )
+    for name, label, default_value, help_text, order in (
+        (
+            "sapiens2_dense_prefetch_teachers",
+            "Prefetch Dense Teachers",
+            True,
+            "Load every selected teacher once during startup so scheduled dense steps reuse the CPU cache.",
+            7.362,
+        ),
+        (
+            "sapiens2_dense_compile",
+            "Compile Dense Teachers",
+            False,
+            "Compile persistent teachers with torch.compile; keep disabled until a local benchmark wins.",
+            7.364,
+        ),
+    ):
+        registry._add_field(
+            ConfigField(
+                name=name,
+                arg_name=f"--{name}",
+                ui_label=label,
+                field_type=FieldType.CHECKBOX,
+                tab="training",
+                section="loss_functions",
+                default_value=default_value,
+                dependencies=dense_dependency,
+                help_text=help_text,
+                tooltip=help_text,
+                importance=ImportanceLevel.EXPERIMENTAL,
+                order=order,
             )
         )
+    registry._add_field(
+        ConfigField(
+            name="sapiens2_dense_saved_tensor_gpu_budget_mb",
+            arg_name="--sapiens2_dense_saved_tensor_gpu_budget_mb",
+            ui_label="Dense Saved-Tensor GPU Budget (MiB)",
+            field_type=FieldType.NUMBER,
+            tab="training",
+            section="loss_functions",
+            default_value=0,
+            validation_rules=[ValidationRule(ValidationRuleType.MIN, value=0, message="Budget must be non-negative")],
+            dependencies=dense_dependency,
+            help_text="Retain small teacher autograd tensors on GPU up to this budget; zero offloads all saved tensors.",
+            tooltip="A bounded budget reduces PCIe transfers without changing tensor values or dense gradients.",
+            importance=ImportanceLevel.EXPERIMENTAL,
+            order=7.363,
+        )
+    )
     registry._add_field(
         ConfigField(
             name="sapiens2_dense_decode_mode",

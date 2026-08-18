@@ -436,6 +436,18 @@ class TestSapiens2DenseFields(unittest.TestCase):
         self.assertEqual("/private/dense-cache", args.sapiens2_dense_target_cache_dir)
         self.assertEqual(8, args.sapiens2_dense_every_n_steps)
 
+    def test_dense_task_checkbox_values_serialize_as_one_comma_separated_cli_argument(self):
+        from simpletuner.helpers.configuration.cli_utils import mapping_to_cli_args
+
+        cli_args = mapping_to_cli_args(
+            {"sapiens2_dense_anchor_tasks": ["seg", "normal", "pointmap"]}
+        )
+
+        self.assertEqual(
+            ["--sapiens2_dense_anchor_tasks=seg,normal,pointmap"],
+            cli_args,
+        )
+
     def test_all_options_translations_and_guides_cover_every_dense_field(self):
         documentation = Path(__file__).resolve().parents[1] / "documentation"
         suffixes = ("", ".es", ".hi", ".ja", ".pt-BR", ".zh")

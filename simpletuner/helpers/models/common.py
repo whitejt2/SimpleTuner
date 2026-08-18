@@ -6460,7 +6460,8 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
             regularizer.close()
         manager = getattr(self, "_dense_teacher_manager", None)
         if manager is not None:
-            manager.unload()
+            clear = getattr(manager, "clear", None)
+            clear() if callable(clear) else manager.unload()
         self._dense_teacher_manager = None
         self._dense_target_set = None
         self.dense_anchor_regularizer = None
@@ -6522,6 +6523,8 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
         manager = Sapiens2DenseTeacherManager(
             cache_dir=configured_hf_cache or "~/.cache/huggingface/hub",
             precision=dense_config.precision,
+            cache_teachers=dense_config.teacher_cache == "cpu",
+            compile_teacher=dense_config.compile_teacher,
         )
         self._dense_teacher_manager = manager
         try:
@@ -6536,6 +6539,12 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
                 local_files_only=dense_config.local_files_only,
             ).prepare(requests)
             self._dense_target_set = target_set
+            if dense_config.prefetch_teachers:
+                manager.prefetch(
+                    tuple(dense_config.asset_specs[task] for task in dense_config.tasks),
+                    device=self.accelerator.device,
+                    local_files_only=dense_config.local_files_only,
+                )
             self.dense_anchor_regularizer = DenseAnchorRegularizer(
                 teacher_manager=manager,
                 tasks=dense_config.tasks,
@@ -6546,6 +6555,7 @@ class ImageModelFoundation(PipelineSupportMixin, VaeLatentScalingMixin, ModelFou
                 end_step=dense_config.end_step,
                 decode_mode=dense_config.decode_mode,
                 keep_loaded=dense_config.keep_loaded,
+                saved_tensor_gpu_budget_mb=dense_config.saved_tensor_gpu_budget_mb,
                 local_files_only=dense_config.local_files_only,
                 asset_specs=dense_config.asset_specs,
             )
