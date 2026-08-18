@@ -45,7 +45,7 @@
   "sapiens2_dense_compile": false,
   "sapiens2_dense_prefetch_teachers": false,
   "sapiens2_dense_saved_tensor_gpu_budget_mb": 2048,
-  "sapiens2_dense_teacher_input_scale": 0.5,
+  "sapiens2_dense_teacher_input_scale": 0.25,
   "sapiens2_dense_target_cache_dir": "",
   "sapiens2_dense_teacher_cache": "none",
   "sapiens2_identity_anchor_enabled": true,
