@@ -493,6 +493,31 @@ def estimate_clean_latents(
     return alpha * noisy_latents - sigma * prediction
 
 
+class _StagedLossGradient(torch.autograd.Function):
+    """Return a scalar loss value while injecting a precomputed boundary gradient."""
+
+    @staticmethod
+    def forward(ctx, boundary: torch.Tensor, boundary_gradient: torch.Tensor, loss_value: torch.Tensor):
+        ctx.save_for_backward(boundary_gradient)
+        return loss_value.detach().clone()
+
+    @staticmethod
+    def backward(ctx, upstream_gradient: torch.Tensor):
+        (boundary_gradient,) = ctx.saved_tensors
+        return boundary_gradient * upstream_gradient, None, None
+
+
+def stage_loss_gradient_at_tensor(loss: torch.Tensor, boundary: torch.Tensor) -> torch.Tensor:
+    """Split first-order reverse-mode differentiation at an intermediate tensor."""
+
+    if loss.ndim != 0:
+        raise ValueError("staged loss must be a scalar tensor")
+    if not boundary.requires_grad:
+        raise ValueError("staged loss boundary must require gradients")
+    (boundary_gradient,) = torch.autograd.grad(loss, boundary, create_graph=False, retain_graph=False)
+    return _StagedLossGradient.apply(boundary, boundary_gradient.detach(), loss.detach())
+
+
 def _freeze_module(module) -> None:
     if hasattr(module, "eval"):
         module.eval()
@@ -828,4 +853,8 @@ class IdentityAnchorRegularizer:
             "sapiens2_identity/peak_allocated_mb": allocated_mb,
             "sapiens2_identity/peak_reserved_mb": reserved_mb,
         }
+        prediction = model_output.get("model_prediction")
+        if prediction is None:
+            raise ValueError("identity anchoring requires model_prediction for staged backward")
+        identity_loss = stage_loss_gradient_at_tensor(identity_loss, prediction)
         return identity_loss, metrics
