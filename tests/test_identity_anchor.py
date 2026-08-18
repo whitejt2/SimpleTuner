@@ -23,6 +23,7 @@ from simpletuner.helpers.training.identity_anchor import (
     IdentityReferenceTargets,
     IdentityTargetRequest,
     estimate_clean_latents,
+    stage_loss_gradient_at_tensor,
 )
 from simpletuner.helpers.training.sapiens2 import (
     Sapiens2AssetSpec,
@@ -80,7 +81,6 @@ class AuxiliaryCacheKeyTests(unittest.TestCase):
             },
             set(base.payload),
         )
-
         variants = (
             {"source_fingerprint": "other-source"},
             {"transform": {"crop": [1, 0, 512, 512], "resize": [1024, 768]}},
@@ -96,6 +96,25 @@ class AuxiliaryCacheKeyTests(unittest.TestCase):
     def test_rejects_non_serializable_transform(self):
         with self.assertRaisesRegex(ValueError, "JSON"):
             make_key(transform={"crop": object()})
+
+
+class StagedIdentityGradientTests(unittest.TestCase):
+    @staticmethod
+    def _loss_and_gradient(*, staged: bool):
+        parameter = torch.tensor([0.25, -0.4], dtype=torch.float32, requires_grad=True)
+        boundary = parameter.square() + 0.125 * parameter
+        loss = boundary.sin().sum() * 0.37
+        if staged:
+            loss = stage_loss_gradient_at_tensor(loss, boundary)
+        gradient = torch.autograd.grad(loss, parameter)[0]
+        return loss.detach(), gradient
+
+    def test_staged_gradient_matches_direct_chain_rule_and_scalar_value(self):
+        direct_loss, direct_gradient = self._loss_and_gradient(staged=False)
+        staged_loss, staged_gradient = self._loss_and_gradient(staged=True)
+
+        torch.testing.assert_close(staged_loss, direct_loss)
+        torch.testing.assert_close(staged_gradient, direct_gradient)
 
 
 class AtomicTensorCacheTests(unittest.TestCase):
@@ -762,7 +781,7 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
         self.assertIsNotNone(inside)
         self.assertIsNone(after)
 
-    def test_keep_loaded_false_offloads_teacher_only_after_backward(self):
+    def test_keep_loaded_false_offloads_teacher_after_staged_teacher_backward(self):
         calls = []
         self.teacher.offload = lambda: calls.append("offload")
         loss, _ = self._regularizer(keep_loaded=False).compute_loss(
@@ -772,13 +791,13 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
             global_step=9,
             optimizer_step_boundary=True,
         )
-        self.assertEqual([], calls)
+        self.assertEqual(["offload"], calls)
 
         loss.backward()
 
         self.assertEqual(["offload"], calls)
 
-    def test_reload_each_event_loads_on_demand_and_unloads_after_backward(self):
+    def test_reload_each_event_loads_on_demand_and_unloads_after_staging(self):
         calls = []
 
         def load_teacher(device):
@@ -802,7 +821,7 @@ class IdentityAnchorRegularizerTests(unittest.TestCase):
             global_step=9,
             optimizer_step_boundary=True,
         )
-        self.assertEqual([("load", "cpu")], calls)
+        self.assertEqual([("load", "cpu"), ("unload", None)], calls)
 
         loss.backward()
 
